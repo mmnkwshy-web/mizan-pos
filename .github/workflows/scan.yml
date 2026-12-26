@@ -1,0 +1,33 @@
+name: defender-check
+on:
+  push:
+    branches: [defender-check]
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@v2
+      - name: Build exe, NSIS and MSI
+        run: npx --yes @tauri-apps/cli@2 build --bundles nsis,msi
+      - name: Scan with Microsoft Defender
+        shell: pwsh
+        run: |
+          $mp = "$env:ProgramFiles\Windows Defender\MpCmdRun.exe"
+          Get-Service WinDefend | Format-List Name,Status,StartType
+          try { Set-Service WinDefend -StartupType Automatic -ErrorAction Stop } catch { "svc: $_" }
+          try { Start-Service WinDefend -ErrorAction Stop } catch { "start: $_" }
+          & $mp -SignatureUpdate | Select-Object -Last 3
+          Get-MpComputerStatus | Format-List AMRunningMode,AntivirusEnabled,AntivirusSignatureVersion,AntivirusSignatureLastUpdated
+          $eicar = "$env:TEMP\eicar.txt"
+          [IO.File]::WriteAllText($eicar, ('X5O!P%@AP[4\PZX54(P^)7CC)7}$' + 'EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*'))
+          "=== self-test (must be detected)"; & $mp -Scan -ScanType 3 -File $eicar -DisableRemediation; "exit $LASTEXITCODE"
+          $files = @(Get-ChildItem target\release\*.exe) + @(Get-ChildItem target\release\bundle\nsis\*.exe) + @(Get-ChildItem target\release\bundle\msi\*.msi)
+          foreach ($f in $files) { "=== $($f.Name) $($f.Length) sha256 $((Get-FileHash $f).Hash)"; & $mp -Scan -ScanType 3 -File $f.FullName -DisableRemediation; "exit $LASTEXITCODE" }
+          exit 0
