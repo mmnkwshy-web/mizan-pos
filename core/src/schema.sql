@@ -33,8 +33,9 @@ CREATE INDEX IF NOT EXISTS ix_sales ON sales(invoice_id);
 CREATE INDEX IF NOT EXISTS ix_sales_p ON sales(product_id);
 CREATE TABLE IF NOT EXISTS serials (
   id INTEGER PRIMARY KEY, product_id INTEGER NOT NULL, serial TEXT NOT NULL COLLATE NOCASE UNIQUE,
-  status TEXT NOT NULL DEFAULT 'in_stock' CHECK (status IN ('in_stock','reserved','sold','damaged')), sale_id INTEGER, at TEXT NOT NULL);
+  status TEXT NOT NULL DEFAULT 'in_stock' CHECK (status IN ('in_stock','reserved','sold','damaged')), sale_id INTEGER, at TEXT NOT NULL, purchase_id INTEGER);
 CREATE INDEX IF NOT EXISTS ix_serials ON serials(product_id, status);
+CREATE INDEX IF NOT EXISTS ix_serials_pu ON serials(purchase_id);
 CREATE TABLE IF NOT EXISTS returns (
   id INTEGER PRIMARY KEY, sale_id INTEGER NOT NULL, invoice_id INTEGER NOT NULL, name TEXT NOT NULL, qty INTEGER NOT NULL, amount INTEGER NOT NULL, cur TEXT NOT NULL,
   reason TEXT NOT NULL DEFAULT '', user_id INTEGER NOT NULL, user TEXT NOT NULL, at TEXT NOT NULL, shift_id INTEGER);
@@ -51,7 +52,8 @@ CREATE TABLE IF NOT EXISTS purchases (
   at TEXT NOT NULL, day TEXT NOT NULL, shift_id INTEGER, status TEXT NOT NULL DEFAULT 'active', cancelled_by TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS purchase_items (
   id INTEGER PRIMARY KEY, purchase_id INTEGER NOT NULL, product_id INTEGER NOT NULL, name TEXT NOT NULL, used INTEGER NOT NULL DEFAULT 0,
-  qty INTEGER NOT NULL, cost INTEGER NOT NULL, cur TEXT NOT NULL, imei TEXT NOT NULL DEFAULT '');
+  qty INTEGER NOT NULL, cost INTEGER NOT NULL, cur TEXT NOT NULL, imei TEXT NOT NULL DEFAULT '',
+  serials TEXT NOT NULL DEFAULT ''); -- سيريالات الخطوط المشتراة، سطر لكل سيريال
 CREATE INDEX IF NOT EXISTS ix_pi ON purchase_items(purchase_id);
 CREATE TABLE IF NOT EXISTS shifts (
   id INTEGER PRIMARY KEY, cashier_id INTEGER NOT NULL, cashier TEXT NOT NULL, opened_at TEXT NOT NULL, closed_at TEXT NOT NULL, invoices INTEGER NOT NULL,
@@ -61,11 +63,22 @@ CREATE TABLE IF NOT EXISTS damaged_log (
   id INTEGER PRIMARY KEY, product_id INTEGER NOT NULL, name TEXT NOT NULL, qty INTEGER NOT NULL, dir TEXT NOT NULL, reason TEXT NOT NULL, user TEXT NOT NULL, at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sheets (
   id INTEGER PRIMARY KEY, title TEXT NOT NULL, department_id INTEGER NOT NULL, department TEXT NOT NULL, user TEXT NOT NULL, at TEXT NOT NULL,
-  notes TEXT NOT NULL DEFAULT '', applied_at TEXT, applied_by TEXT NOT NULL DEFAULT '');
+  notes TEXT NOT NULL DEFAULT '', applied_at TEXT, applied_by TEXT NOT NULL DEFAULT '', is_lines INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS sheet_items (
   id INTEGER PRIMARY KEY, sheet_id INTEGER NOT NULL, product_id INTEGER NOT NULL, name TEXT NOT NULL, barcode TEXT NOT NULL DEFAULT '',
   system INTEGER NOT NULL, actual INTEGER NOT NULL, counted INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS ix_si ON sheet_items(sheet_id);
+CREATE TABLE IF NOT EXISTS sheet_serials (id INTEGER PRIMARY KEY, sheet_id INTEGER NOT NULL, name TEXT NOT NULL, serial TEXT NOT NULL, state TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS ix_ss ON sheet_serials(sheet_id);
+-- سجل المشتريات: أرشيف مستقل لا يمس المخزن ولا الصندوق ولا الأسعار
+CREATE TABLE IF NOT EXISTS archives (
+  id INTEGER PRIMARY KEY, number TEXT NOT NULL UNIQUE, rid TEXT UNIQUE, seller TEXT NOT NULL, phone TEXT NOT NULL DEFAULT '', id_no TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '',
+  main INTEGER NOT NULL DEFAULT 0, usd INTEGER NOT NULL DEFAULT 0, day TEXT NOT NULL, user_id INTEGER NOT NULL, user TEXT NOT NULL, at TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active', cancelled_by TEXT NOT NULL DEFAULT '');
+CREATE INDEX IF NOT EXISTS ix_arch ON archives(day);
+CREATE TABLE IF NOT EXISTS archive_items (
+  id INTEGER PRIMARY KEY, archive_id INTEGER NOT NULL, name TEXT NOT NULL, used INTEGER NOT NULL DEFAULT 0, qty INTEGER NOT NULL, cost INTEGER NOT NULL, cur TEXT NOT NULL, imei TEXT NOT NULL DEFAULT '');
+CREATE INDEX IF NOT EXISTS ix_archi ON archive_items(archive_id);
 CREATE TABLE IF NOT EXISTS wallets (
   product_id INTEGER NOT NULL, user_id INTEGER NOT NULL, balance INTEGER NOT NULL DEFAULT 0 CHECK (balance >= 0), PRIMARY KEY (product_id, user_id));
 CREATE TABLE IF NOT EXISTS ledger (

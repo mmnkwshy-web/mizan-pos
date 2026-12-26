@@ -173,6 +173,7 @@ impl App {
         }
         let id = gi(&v, "id");
         set(&mut v, "items", self.items(id)?);
+        set(&mut v, "history", self.db.rows("SELECT name,qty,amount,cur,reason,user,at FROM returns WHERE invoice_id=? ORDER BY id", p![id])?);
         set(&mut v, "refunds", self.db.rows("SELECT cur,SUM(amount) amount FROM returns WHERE invoice_id=? GROUP BY cur", p![id])?);
         Ok(v)
     }
@@ -298,16 +299,15 @@ impl App {
         )?))
     }
 
-    pub(crate) fn return_save(&self, u: &User, p: &Value) -> R<Value> {
-        u.need(&["return"])?;
+    /// يرجع كمية من بند واحد. يعيد (المبلغ، العملة)
+    fn return_one(&self, u: &User, sale: i64, qty: i64, reason: &str) -> R<(i64, String)> {
         let s = self
             .db
-            .one("SELECT s.*,i.status FROM sales s JOIN invoices i ON i.id=s.invoice_id WHERE s.id=? AND i.status='paid'", p![num(p, "sale_id")?])?
+            .one("SELECT s.*,i.status FROM sales s JOIN invoices i ON i.id=s.invoice_id WHERE s.id=? AND i.status='paid'", p![sale])?
             .ok_or("الإرجاع للفواتير المدفوعة فقط.")?;
         if gi(&s, "face") > 0 {
             return Err("مبيعات بطاقات الرصيد لا تُرجَع من هذه الصفحة. راجع مدير الأرصدة.".into());
         }
-        let qty = num(p, "qty")?;
         if qty < 1 || qty > gi(&s, "qty") - gi(&s, "returned") {
             return Err("الكمية المطلوب إرجاعها غير صالحة أو تم إرجاعها مسبقاً.".into());
         }
@@ -320,9 +320,45 @@ impl App {
         let amount = qty * gi(&s, "price");
         self.db.exec(
             &format!("INSERT INTO returns(sale_id,invoice_id,name,qty,amount,cur,reason,user_id,user,at) VALUES(?,?,?,?,?,?,?,?,?,{NOW})"),
-            p![id, gi(&s, "invoice_id"), gs(&s, "name"), qty, amount, gs(&s, "cur"), text(p, "reason"), u.id, u.name.clone()],
+            p![id, gi(&s, "invoice_id"), gs(&s, "name"), qty, amount, gs(&s, "cur"), reason, u.id, u.name.clone()],
         )?;
-        Ok(obj! {"amount" => amount, "cur" => gs(&s, "cur")})
+        Ok((amount, gs(&s, "cur")))
+    }
+
+    pub(crate) fn return_save(&self, u: &User, p: &Value) -> R<Value> {
+        u.need(&["return"])?;
+        let (amount, c) = self.return_one(u, num(p, "sale_id")?, num(p, "qty")?, &text(p, "reason"))?;
+        Ok(obj! {"amount" => amount, "cur" => c})
+    }
+
+    /// إرجاع مواد محددة من الفاتورة أو كل المتبقي فيها دفعة واحدة
+    pub(crate) fn invoice_return(&self, u: &User, p: &Value) -> R<Value> {
+        u.need(&["return"])?;
+        let id = num(p, "id")?;
+        let left = self.db.rows("SELECT id,qty-returned n FROM sales WHERE invoice_id=? AND face=0 AND qty>returned", p![id])?;
+        let mut want: Vec<(i64, i64)> = Vec::new();
+        if flag(p, "full") {
+            want = left.iter().map(|r| (gi(r, "id"), gi(r, "n"))).collect();
+        } else {
+            for i in list(p, "items") {
+                let sale = num(i, "sale_id")?;
+                if !left.iter().any(|r| gi(r, "id") == sale) {
+                    return Err("توجد مادة لا يمكن إرجاعها من هذه الفاتورة أو أُرجعت مسبقاً.".into());
+                }
+                want.push((sale, num(i, "qty")?));
+            }
+        }
+        if want.is_empty() {
+            return Err("لا توجد مواد لإرجاعها.".into());
+        }
+        let (mut total, mut pieces) = (Two::default(), 0);
+        let reason = text(p, "reason");
+        for (sale, qty) in want {
+            let (amount, c) = self.return_one(u, sale, qty, &reason)?;
+            total.add(&c, amount);
+            pieces += qty;
+        }
+        Ok(obj! {"pieces" => pieces, "main" => total.main, "usd" => total.usd})
     }
 
     pub(crate) fn returns(&self, u: &User, p: &Value) -> R<Value> {

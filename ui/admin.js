@@ -20,7 +20,7 @@ PAGES.invoice_settings = async el => {
 };
 
 // ---- حسابات الموظفين ----
-const PRESET = [['بائع', 'sell lines_pos customers'], ['كاشير', 'cashier cashier_log return customers debts'], ['أمين مخزن', 'inventory lines_stock damaged admin departments'], ['موظف جرد', 'stocktake'], ['مشتريات', 'purchase purchases_log'], ['مدير أرصدة', 'balances'], ['مسح', '']];
+const PRESET = [['بائع', 'sell lines_pos customers'], ['كاشير', 'cashier cashier_log return customers debts'], ['أمين مخزن', 'inventory lines_stock lines_purchase damaged admin departments'], ['موظف جرد', 'stocktake'], ['مشتريات', 'purchase lines_purchase purchases_log archive'], ['مدير أرصدة', 'balances'], ['مسح', '']];
 function accountForm(f, u, deps, done) {
   const groups = [...new Set(S.perms.map(p => p.group))], has = u.perms ? u.perms.split(',') : [];
   f.innerHTML = `${fld('الاسم الكامل', inp('name', u.name, 'placeholder="مثال: أحمد علي"'))}${fld('اسم المستخدم (بالإنكليزية، بدون مسافات)', inp('username', u.username, LTR + ' placeholder="ahmed"'))}<label>${u.id ? 'كلمة مرور جديدة (اتركها فارغة للإبقاء على الحالية)' : 'كلمة المرور'}</label><div class="row" style="flex-wrap:nowrap;margin-bottom:12px"><input type="password" name="password" dir="ltr" autocomplete="new-password" class="sp"><button type="button" class="btn-secondary s" id="ey" aria-label="إظهار">👁</button><button type="button" class="btn-secondary s" id="gn">توليد</button></div>

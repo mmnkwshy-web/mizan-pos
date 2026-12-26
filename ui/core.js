@@ -93,6 +93,13 @@ const debounce = (fn, ms = 200) => { let t; return (...a) => { clearTimeout(t); 
 const search = (el, name, fn) => $(`[name="${name}"]`, el).addEventListener('input', debounce(() => run(fn)));
 const enter = (input, fn) => input.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); fn(); } });
 
+/** خانة سكنر: Enter أو Tab، أو مسح سريع متتابع من جهاز لا يرسل نهاية السطر */
+const scanner = (input, fn) => {
+  let t = [], timer; const go = () => { clearTimeout(timer); t = []; fn(); };
+  input.addEventListener('keydown', e => { if (e.key === 'Enter' || (e.key === 'Tab' && input.value.trim())) { e.preventDefault(); go(); } });
+  input.addEventListener('input', () => { clearTimeout(timer); t.push(performance.now()); if (t.length > 12) t.shift(); if (t.length >= 5 && (t[t.length - 1] - t[0]) / (t.length - 1) < 45) timer = setTimeout(go, 220); });
+};
+
 /** يصغر الصورة قبل حفظها */
 async function readImage(file, max, type = 'image/jpeg') {
   const u = URL.createObjectURL(file), im = new Image(); im.src = u;

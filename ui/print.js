@@ -17,16 +17,18 @@ function printInvoice(v) {
   const left = i => i.qty - i.returned;
   return printPage(`<div class="inv">${printHead()}<div class="mt"><div><b>رقم الفاتورة:</b> ${X(v.number)}</div><div><b>التاريخ والوقت:</b> ${T(v.paid_at || v.at)}</div><div><b>الزبون:</b> ${h(v.customer)}</div><div><b>البائع:</b> ${h(v.seller)}</div><div><b>الهاتف:</b> ${X(v.phone)}</div><div><b>العنوان:</b> ${h(place(v))}</div>${v.status === 'debt' ? '<div><b>بيع آجل (دين)</b></div>' : v.status === 'pending' ? '<div><b>غير مدفوعة</b></div>' : ''}</div>
     <table><thead><tr><th>#</th><th>المادة</th><th>الكمية</th><th>سعر المفرد</th><th>المجموع</th></tr></thead><tbody>${v.items.filter(i => left(i) > 0).map((i, n) => tr([n + 1, h(itemName(i)) + (itemSub(i) ? `<br><small>${X(itemSub(i))}</small>` : ''), N(left(i)), M(i.price, i.cur), `<b>${M(i.price * left(i), i.cur)}</b>`])).join('')}</tbody></table>
-    <div class="tt">${v.delivery ? `<div>أجور التوصيل: <b>${M(v.delivery)}</b></div>` : ''}${net(v).main || !net(v).usd ? `<div>الإجمالي: <b>${M(net(v).main)}</b></div>` : ''}${net(v).usd ? `<div>الإجمالي بالدولار: <b>${M(net(v).usd, 'usd')}</b></div>` : ''}</div>
+    <div class="tt">${(v.refunds || []).length ? `<div>المرتجع: <b>${v.refunds.map(r => M(r.amount, r.cur)).join(' + ')}</b></div>` : ''}${allBack(v) ? '<div><b>فاتورة مرتجعة بالكامل</b></div>' : ''}${v.delivery ? `<div>أجور التوصيل: <b>${M(v.delivery)}</b></div>` : ''}${net(v).main || !net(v).usd ? `<div>الإجمالي: <b>${M(net(v).main)}</b></div>` : ''}${net(v).usd ? `<div>الإجمالي بالدولار: <b>${M(net(v).usd, 'usd')}</b></div>` : ''}</div>
     ${v.notes ? `<div>ملاحظات: ${h(v.notes)}</div>` : ''}<div class="ft">${h(S.settings.footer_note)}</div></div>`, 'size:A5;margin:0');
 }
+/** أُرجعت كل موادها */
+const allBack = v => v.items.length > 0 && v.items.every(i => i.returned >= i.qty);
 /** صافي الفاتورة بعد المرتجعات */
 function net(v) { const o = { main: v.main, usd: v.usd }; for (const r of v.refunds || []) o[r.cur] -= r.amount; return o; }
 
-function printPurchase(p) {
-  return printPage(`<div class="inv">${printHead()}<h2 style="text-align:center;margin:0 0 6px;font-size:16px">وصل استلام بضاعة (شراء)</h2><div class="mt"><div>الرقم: <b>${X(p.number)}</b></div><div>التاريخ: <b>${T(p.at)}</b></div><div>البائع: <b>${h(p.seller)}</b></div><div>الهاتف: ${X(p.phone)}</div>${p.id_no ? `<div>رقم الهوية: ${X(p.id_no)}</div>` : ''}<div>المستلم: ${h(p.user)}</div></div>
+function printPurchase(p, archive) {
+  return printPage(`<div class="inv">${printHead()}<h2 style="text-align:center;margin:0 0 6px;font-size:16px">${archive ? 'سجل شراء (أرشيف)' : 'وصل استلام بضاعة (شراء)'}${p.status === 'active' ? '' : ' — ملغاة'}</h2><div class="mt"><div>الرقم: <b>${X(p.number)}</b></div><div>التاريخ: <b>${archive ? X(p.day) : T(p.at)}</b></div><div>البائع: <b>${h(p.seller)}</b></div><div>الهاتف: ${X(p.phone)}</div>${p.id_no ? `<div>رقم الهوية: ${X(p.id_no)}</div>` : ''}<div>المستلم: ${h(p.user)}</div></div>
     <table><thead><tr><th>#</th><th>المادة</th><th>الحالة</th><th>الكمية</th><th>سعر القطعة</th><th>المجموع</th></tr></thead><tbody>${p.items.map((i, n) => tr([n + 1, h(i.name) + (i.imei ? `<br><small>${X('IMEI: ' + i.imei)}</small>` : ''), i.used ? 'مستعمل' : 'جديد', N(i.qty), M(i.cost, i.cur), `<b>${M(i.cost * i.qty, i.cur)}</b>`])).join('')}</tbody></table>
-    <div class="tt">الإجمالي: <b>${MM(p.main, p.usd)}</b></div>${p.notes ? `<div>ملاحظات: ${h(p.notes)}</div>` : ''}<div class="sg"><div>توقيع البائع</div><div>توقيع المستلم</div></div></div>`, 'size:A5;margin:0');
+    ${p.items.filter(i => i.serials).map(i => `<div class="sns"><b>سيريالات ${h(i.name)} (${i.qty}):</b><div>${i.serials.split('\n').map(s => `<span>${h(s)}</span>`).join('')}</div></div>`).join('')}<div class="tt">الإجمالي: <b>${MM(p.main, p.usd)}</b></div>${p.notes ? `<div>ملاحظات: ${h(p.notes)}</div>` : ''}<div class="sg"><div>توقيع البائع</div><div>توقيع المستلم</div></div></div>`, 'size:A5;margin:0');
 }
 
 /** يرسم الإيصال بعرض الطابعة: 384 نقطة لورق 58 مم، و576 لورق 80 مم */
@@ -61,6 +63,7 @@ async function drawReceipt(v) {
   if (t.main || !t.usd) pair(`الإجمالي (${s.currency})`, cash(t.main), fs * 1.3, true);
   if (t.usd) pair('الإجمالي (دولار)', cash(t.usd, 'usd'), fs * 1.3, true);
   if (v.received > v.main && !v.usd) { pair('المستلم', cash(v.received)); pair('الباقي', cash(v.received - v.main)); }
+  if (allBack(v)) center('فاتورة مرتجعة بالكامل', fs * 1.1, true); else if ((v.refunds || []).length) pair('المرتجع', v.refunds.map(r => cash(r.amount, r.cur)).join(' + '));
   if (v.status === 'debt') center('بيع آجل (دين)', fs * 1.2, true);
   if (v.status === 'pending') center('غير مدفوعة', fs * 1.2, true);
   if (v.notes) right('ملاحظات: ' + v.notes, fs * .9);

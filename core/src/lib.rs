@@ -24,7 +24,9 @@ pub const PERMS: &[(&str, &str, &str, &str)] = &[
     ("debts", "المديونون", "عرض الديون وتسجيل تسديدها", "المبيعات"),
     ("balances", "الأرصدة", "إدارة بطاقات الرصيد وتوزيعها على موظفي القسم", "المبيعات"),
     ("purchase", "الشراء", "تسجيل مشتريات جديدة ومستعملة وإضافتها للمخزن", "المشتريات"),
-    ("purchases_log", "سجل المشتريات", "عرض فواتير الشراء وطباعة وصولاتها", "المشتريات"),
+    ("lines_purchase", "شراء الخطوط", "تسجيل فواتير شراء الخطوط بمسح السيريالات", "المشتريات"),
+    ("purchases_log", "فواتير الشراء", "عرض فواتير الشراء وطباعة وصولاتها", "المشتريات"),
+    ("archive", "سجل المشتريات", "أرشفة مشتريات للحفظ فقط دون أي تأثير في المخزن أو الصندوق", "المشتريات"),
     ("inventory", "المخزن", "عرض المخزن وقيمته", "المخزن"),
     ("lines_stock", "مخزن الخطوط", "إضافة الخطوط بالسكنر وعرض السيريالات", "المخزن"),
     ("damaged", "التوالف", "تحويل المواد إلى التوالف وإرجاعها", "المخزن"),
@@ -37,6 +39,9 @@ pub const PERMS: &[(&str, &str, &str, &str)] = &[
 
 /// عمليات لا تُنفذ إلا من الحاسبة الرئيسية نفسها
 const LOCAL_ONLY: &[&str] = &["setup", "recover", "backup_now", "backup_list", "backup_restore", "reset", "network", "network_save"];
+
+/// إصدار بنية قاعدة البيانات
+pub(crate) const DB_VERSION: i64 = 3;
 
 #[derive(Clone, Default)]
 pub struct User {
@@ -209,11 +214,26 @@ impl App {
 
     pub(crate) fn init(&self) -> R<()> {
         self.db.batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
-        if self.db.int("PRAGMA user_version", p![])? > 2 {
+        let ver = self.db.int("PRAGMA user_version", p![])?;
+        if ver > DB_VERSION {
             return Err("قاعدة البيانات من إصدار أحدث من هذا البرنامج. حدّث البرنامج أولاً.".into());
         }
-        self.db.batch(include_str!("schema.sql"))?;
-        self.db.batch("PRAGMA user_version=2;")
+        // الترقية من 2 إلى 3: نسخة احتياطية أولاً، ثم تُنفذ كلها أو لا يُنفذ منها شيء
+        let upgrade = if ver == 2 {
+            self.backup("before-update")?;
+            "ALTER TABLE serials ADD COLUMN purchase_id INTEGER;
+             ALTER TABLE purchase_items ADD COLUMN serials TEXT NOT NULL DEFAULT '';
+             ALTER TABLE sheets ADD COLUMN is_lines INTEGER NOT NULL DEFAULT 0;
+             UPDATE users SET perms=perms||',lines_purchase' WHERE ','||perms||',' LIKE '%,lines_stock,%';
+             UPDATE users SET perms=perms||',archive' WHERE ','||perms||',' LIKE '%,purchase,%';"
+        } else {
+            ""
+        };
+        let r = self.db.batch(&format!("BEGIN IMMEDIATE; {upgrade} {} PRAGMA user_version={DB_VERSION}; COMMIT;", include_str!("schema.sql")));
+        if r.is_err() {
+            let _ = self.db.batch("ROLLBACK");
+        }
+        r
     }
 
     pub(crate) fn user(&self, token: &str) -> R<User> {
@@ -331,6 +351,9 @@ impl App {
             "damaged_move" => self.damaged_move(u, p),
             "stocktake" => self.stocktake(u, p),
             "stocktake_save" => self.stocktake_save(u, p),
+            "stocktake_lines" => self.stocktake_lines(u, p),
+            "serials_lookup" => self.serials_lookup(u, p),
+            "stocktake_lines_save" => self.stocktake_lines_save(u, p),
             "sheets" => self.sheets(u),
             "sheet" => self.sheet(u, p),
             "sheet_apply" => self.sheet_apply(u, p),
@@ -349,6 +372,7 @@ impl App {
             "cashier_note" => self.cashier_note(u, p),
             "returnable" => self.returnable(u, p),
             "return_save" => self.return_save(u, p),
+            "invoice_return" => self.invoice_return(u, p),
             "returns" => self.returns(u, p),
 
             "shift_open" => self.shift_open(u),
@@ -362,6 +386,13 @@ impl App {
             "debt_pay" => self.debt_pay(u, p),
             "purchase_data" => self.purchase_data(u),
             "purchase_save" => self.purchase_save(u, p),
+            "lines_purchase_data" => self.lines_purchase_data(u),
+            "lines_purchase_check" => self.lines_purchase_check(u, p),
+            "lines_purchase_save" => self.lines_purchase_save(u, p),
+            "archives" => self.archives(u, p),
+            "archive" => self.archive(u, p),
+            "archive_save" => self.archive_save(u, p),
+            "archive_cancel" => self.archive_cancel(u, p),
             "purchase" => self.purchase(u, p),
             "purchases" => self.purchases(u, p),
             "purchase_cancel" => self.purchase_cancel(u, p),

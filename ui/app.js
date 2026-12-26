@@ -3,7 +3,7 @@
 const NAV = [
   ['pos', '🛒 نقطة البيع', 'sell', ''], ['purchase', '🧾 شراء', 'purchase', ''], ['cashier', '💵 الكاشير', 'cashier', ''],
   ['lines_pos', '📱 نقطة بيع الخطوط', 'lines_pos', 'المبيعات'], ['shifts', '📒 سجل الكاشير', 'cashier_log', 'المبيعات'], ['customers', '👥 الزبائن', 'customers', 'المبيعات'], ['debts', '💰 المديونون', 'debts', 'المبيعات'], ['returns', '↩️ المرتجعات', 'return', 'المبيعات'], ['balances', '💳 الأرصدة', 'balances', 'المبيعات'],
-  ['purchases', '📜 سجل المشتريات', 'purchases_log', 'المشتريات'],
+  ['lines_purchase', '📲 شراء الخطوط', 'lines_purchase', 'المشتريات'], ['purchases', '🧾 فواتير الشراء', 'purchases_log', 'المشتريات'], ['archive', '📜 سجل المشتريات', 'archive', 'المشتريات'],
   ['inventory', '📦 المخزن', 'inventory', 'المخزن'], ['lines', '📱 مخزن الخطوط', 'lines_stock', 'المخزن'], ['damaged', '🗑️ التوالف', 'damaged', 'المخزن'], ['stocktake', '📋 جرد المخزون', 'stocktake', 'المخزن'],
   ['materials', '⚙️ إدارة المواد', 'admin', 'الإدارة'], ['sales_log', '📊 سجل بيع', 'sales_log', 'الإدارة'], ['departments', '🗂️ الأقسام', 'departments', 'الإدارة'], ['invoice_settings', '🧾 تخصيص الفاتورة', 'invoice_settings', 'الإدارة'], ['accounts', '🔑 حسابات الموظفين', '*', 'الإدارة'], ['settings', '🛡️ إعدادات المدير', '*', 'الإدارة']];
 const HEAD = { cashier: '💵 شاشة الكاشير — الوارد والصادر', purchase: '🧾 شراء (جديد ومستعمل)', inventory: '📦 جرد وقيمة المخزن', stocktake: '📋 جرد المخزون بالباركود', sales_log: '📊 سجل بيع الأقسام', departments: '🏷️ إدارة أقسام المبيعات', materials: '⚙️ إدارة المواد والمخزن', accounts: '🔑 حسابات الموظفين والصلاحيات', settings: '🛡️ إعدادات المدير والعملة', debts: '💰 المديونون — سجل الديون', balances: '💳 بطاقات الرصيد', invoice_settings: '🧾 تخصيص نصوص ولوغو الفاتورة' };

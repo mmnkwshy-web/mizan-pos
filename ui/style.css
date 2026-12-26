@@ -255,3 +255,18 @@ button.s{min-height:36px;padding:6px 12px;font-size:.84rem}button.lnk{all:unset;
  .rep{padding:9mm;font-size:11.5px}.rep h1{font-size:18px;margin:0 0 6px}.rep h3{margin:12px 0 5px}
  #print .lab{border:0;break-after:page}
 }
+
+/* شراء الخطوط، الأرشيف، جرد السيريال، فواتير الزبون */
+.price-btns { display: flex; gap: 6px; margin: 5px 0; }
+.price-btns button { flex: 1; min-height: 32px; padding: 3px 6px; font-size: .8rem; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; max-height: 220px; overflow-y: auto; margin-top: 8px; direction: ltr; }
+.chips .lnk { padding: 0 4px; min-height: 0; }
+.note { background: #fbf6e3; border: 1px solid var(--gold); border-radius: 8px; padding: 8px 12px; }
+.okmsg { background: #e3f1e8; color: var(--green-700); border-radius: 8px; padding: 10px 12px; font-weight: 800; }
+.sns { margin-top: 10px; }
+.sns > div { direction: ltr; display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 2px 14px; font-family: Consolas, monospace; font-size: .88rem; user-select: text; }
+.stepq { display: inline-flex; gap: 4px; align-items: center; }
+.stepq button { min-width: 36px; min-height: 36px; padding: 0; }
+.stepq input { width: 58px; margin: 0; min-height: 36px; text-align: center; }
+.inv-line { display: grid; grid-template-columns: 1.5fr 1.2fr 1fr .6fr 1.2fr auto; gap: 10px; align-items: center; width: 100%; text-align: right; background: #fff; color: inherit; border: 1px solid var(--line); border-right: 4px solid var(--gold); border-radius: 8px; padding: 10px 12px; margin-bottom: 8px; font-weight: 500; }
+.inv-line:hover, .inv-line:focus-visible { background: var(--green-50, #f1f8f3); }

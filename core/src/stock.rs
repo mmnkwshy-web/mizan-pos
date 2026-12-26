@@ -4,6 +4,23 @@ use crate::*;
 const PRODUCT: &str = "SELECT p.id,p.barcode,p.name,p.buy,p.sell,p.cur,p.stock,p.reserved,p.damaged,p.department_id,p.is_balance,p.pool,p.markup_type,p.markup,p.is_used,p.img,p.created_at,d.name department,d.is_lines
   FROM products p JOIN departments d ON d.id=p.department_id WHERE p.active=1";
 
+/// قائمة سيريالات نظيفة بلا تكرار
+pub(crate) fn serial_list(p: &Value, k: &str) -> R<Vec<String>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for v in list(p, k).iter().filter_map(|v| v.as_str()) {
+        let s: String = clean(v).chars().take(64).collect();
+        if !s.is_empty() && seen.insert(s.to_lowercase()) {
+            out.push(s);
+        }
+    }
+    if out.len() > MAX_LINES {
+        return Err(format!("الحد الأعلى {MAX_LINES} خط في المرة الواحدة."));
+    }
+    Ok(out)
+}
+const MAX_LINES: usize = 5000;
+
 impl App {
     pub(crate) fn product(&self, id: i64) -> R<Value> {
         self.db.one(&format!("{PRODUCT} AND p.id=?"), p![id])?.ok_or_else(|| "المادة غير موجودة".to_string())
@@ -186,7 +203,7 @@ impl App {
     }
 
     // ---- الخطوط ----
-    fn add_serials(&self, product: i64, raw: &[Value]) -> R<Value> {
+    pub(crate) fn add_serials(&self, product: i64, raw: &[Value]) -> R<Value> {
         let mut added = 0i64;
         let mut dups: Vec<Value> = Vec::new();
         for s in raw.iter().filter_map(|v| v.as_str()) {
@@ -348,10 +365,97 @@ impl App {
         Ok(Value::from(sheet))
     }
 
+    // ---- جرد الخطوط بالسيريال ----
+    fn lines_dept(&self, u: &User, p: &Value) -> R<Value> {
+        u.need(&["stocktake"])?;
+        let d = self.dept(num(p, "dept")?)?;
+        if gi(&d, "is_lines") != 1 || !u.sees(gi(&d, "id")) {
+            return Err("يرجى اختيار قسم خطوط مسموح لك لإجراء الجرد.".into());
+        }
+        Ok(d)
+    }
+
+    /// السيريالات المفروض وجودها في القسم (المحجوز عند الكاشير يُميز بحالته)
+    pub(crate) fn stocktake_lines(&self, u: &User, p: &Value) -> R<Value> {
+        let d = self.lines_dept(u, p)?;
+        Ok(Value::from(self.db.rows(
+            "SELECT s.serial,s.product_id,s.status,p.name FROM serials s JOIN products p ON p.id=s.product_id
+             WHERE p.department_id=? AND s.status IN ('in_stock','reserved') ORDER BY p.name,s.id",
+            p![gi(&d, "id")],
+        )?))
+    }
+
+    /// حالة سيريال مُسح: ok, sold, damaged, other (قسم آخر), unknown
+    fn serial_state(&self, dep: i64, serial: &str) -> R<(String, String, &'static str)> {
+        let r = self.db.one("SELECT s.serial,s.status,p.name,p.department_id FROM serials s JOIN products p ON p.id=s.product_id WHERE s.serial=?", p![serial])?;
+        Ok(match r {
+            None => (serial.to_string(), String::new(), "unknown"),
+            Some(r) => {
+                let st = match gs(&r, "status").as_str() {
+                    _ if gi(&r, "department_id") != dep => "other",
+                    "in_stock" | "reserved" => "ok",
+                    "damaged" => "damaged",
+                    _ => "sold",
+                };
+                (gs(&r, "serial"), gs(&r, "name"), st)
+            }
+        })
+    }
+
+    pub(crate) fn serials_lookup(&self, u: &User, p: &Value) -> R<Value> {
+        let dep = gi(&self.lines_dept(u, p)?, "id");
+        let mut out = Vec::new();
+        for s in serial_list(p, "serials")? {
+            let (serial, name, state) = self.serial_state(dep, &s)?;
+            out.push(obj! {"serial" => serial, "name" => name, "state" => state});
+        }
+        Ok(Value::from(out))
+    }
+
+    /// يحفظ تقرير الجرد فقط ولا يغير المخزن. الحالات تُقرأ من قاعدة البيانات لحظة الحفظ.
+    pub(crate) fn stocktake_lines_save(&self, u: &User, p: &Value) -> R<Value> {
+        let d = self.lines_dept(u, p)?;
+        let dep = gi(&d, "id");
+        let scanned = serial_list(p, "serials")?;
+        if scanned.is_empty() {
+            return Err("لم تمسح أي سيريال بعد.".into());
+        }
+        // ما كان متوفراً لحظة مسحه ثم بيع قبل الحفظ لا يُعد خطأ
+        let seen_ok: std::collections::HashSet<String> = list(p, "ok").iter().filter_map(|v| v.as_str()).map(|s| clean(s).to_lowercase()).collect();
+        let mut keys = std::collections::HashSet::new();
+        let mut rows: Vec<(String, String, &str)> = Vec::new();
+        for s in &scanned {
+            let (serial, name, mut state) = self.serial_state(dep, s)?;
+            if state == "sold" && seen_ok.contains(&s.to_lowercase()) {
+                state = "sold_after";
+            }
+            keys.insert(serial.to_lowercase());
+            rows.push((name, serial, state));
+        }
+        for r in list(&obj! {"l" => self.stocktake_lines(u, p)?}, "l") {
+            let serial = gs(r, "serial");
+            if !keys.contains(&serial.to_lowercase()) {
+                rows.push((gs(r, "name"), serial, if gs(r, "status") == "in_stock" { "missing" } else { "reserved" }));
+            }
+        }
+        let title = match text(p, "title") {
+            t if t.is_empty() => format!("جرد {}", gs(&d, "name")),
+            t => t,
+        };
+        let sheet = self.db.insert(
+            &format!("INSERT INTO sheets(title,department_id,department,user,at,notes,is_lines) VALUES(?,?,?,?,{NOW},?,1)"),
+            p![title, dep, gs(&d, "name"), u.name.clone(), text(p, "notes")],
+        )?;
+        for (name, serial, state) in rows {
+            self.db.exec("INSERT INTO sheet_serials(sheet_id,name,serial,state) VALUES(?,?,?,?)", p![sheet, name, serial, state])?;
+        }
+        Ok(Value::from(sheet))
+    }
+
     pub(crate) fn sheets(&self, u: &User) -> R<Value> {
         u.need(&["stocktake"])?;
         Ok(Value::from(self.db.rows(
-            &format!("SELECT s.*,(SELECT COUNT(*) FROM sheet_items i WHERE i.sheet_id=s.id) items FROM sheets s WHERE 1=1{} ORDER BY s.id DESC LIMIT 200", u.dept_sql("s.department_id")),
+            &format!("SELECT s.*,CASE s.is_lines WHEN 1 THEN (SELECT COUNT(*) FROM sheet_serials i WHERE i.sheet_id=s.id) ELSE (SELECT COUNT(*) FROM sheet_items i WHERE i.sheet_id=s.id) END items FROM sheets s WHERE 1=1{} ORDER BY s.id DESC LIMIT 200", u.dept_sql("s.department_id")),
             p![],
         )?))
     }
@@ -364,6 +468,10 @@ impl App {
         }
         let items = self.db.rows("SELECT * FROM sheet_items WHERE sheet_id=? ORDER BY id", p![gi(&s, "id")])?;
         set(&mut s, "items", items);
+        if gi(&s, "is_lines") == 1 {
+            let l = self.db.rows("SELECT name,serial,state FROM sheet_serials WHERE sheet_id=? ORDER BY name,id", p![gi(&s, "id")])?;
+            set(&mut s, "serials", l);
+        }
         Ok(s)
     }
 
@@ -373,6 +481,9 @@ impl App {
         let s = self.sheet(&User { admin: true, ..u.clone() }, p)?;
         if !u.sees(gi(&s, "department_id")) {
             return Err("القسم غير مسموح لك.".into());
+        }
+        if gi(&s, "is_lines") == 1 {
+            return Err("جرد الخطوط تقرير فقط. صحح السيريالات من «مخزن الخطوط».".into());
         }
         if has(&s, "applied_at") {
             return Err("طُبق هذا الجرد مسبقاً.".into());

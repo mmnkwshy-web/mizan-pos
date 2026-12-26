@@ -412,7 +412,7 @@ impl App {
             let ok = t.one("PRAGMA integrity_check", p![])?.map(|r| gs(&r, "integrity_check")).unwrap_or_default();
             let ver = t.int("PRAGMA user_version", p![])?;
             let admins = t.int("SELECT COUNT(*) FROM users WHERE admin=1", p![]).unwrap_or(0);
-            if ok != "ok" || ver != 2 || admins == 0 {
+            if ok != "ok" || !(2..=DB_VERSION).contains(&ver) || admins == 0 {
                 return Err("ملف النسخة تالف أو من إصدار قديم لا يتوافق مع هذا البرنامج".into());
             }
         }
@@ -442,7 +442,8 @@ impl App {
         let r = self.db.batch(
             "BEGIN IMMEDIATE;
              DELETE FROM sales; DELETE FROM invoices; DELETE FROM returns; DELETE FROM serials; DELETE FROM debts; DELETE FROM debt_payments;
-             DELETE FROM purchase_items; DELETE FROM purchases; DELETE FROM shifts; DELETE FROM damaged_log; DELETE FROM sheet_items; DELETE FROM sheets;
+             DELETE FROM purchase_items; DELETE FROM purchases; DELETE FROM shifts; DELETE FROM damaged_log; DELETE FROM sheet_items; DELETE FROM sheet_serials; DELETE FROM sheets;
+             DELETE FROM archive_items; DELETE FROM archives;
              DELETE FROM wallets; DELETE FROM ledger; DELETE FROM product_images; DELETE FROM product_prices; DELETE FROM products;
              DELETE FROM user_departments; DELETE FROM users WHERE admin=0; DELETE FROM departments; INSERT INTO departments(name) VALUES('قسم عام'); COMMIT;",
         );

@@ -336,3 +336,164 @@ fn two_computers() {
     pc.call("", "device_disconnect", &Value::Null).unwrap();
     assert_eq!(g(&pc.call("", "boot", &Value::Null).unwrap(), "ready"), &Value::from(false));
 }
+
+fn strs(l: &[&str]) -> Vec<Value> {
+    l.iter().map(|x| Value::from(*x)).collect()
+}
+/// قسم خطوط ومادة فيه
+fn line(t: &mut T, serials: &[&str]) -> (i64, i64) {
+    let d = t.ok("department_save", obj! {"name"=>"الخطوط","is_lines"=>true});
+    let d = d.as_i64().unwrap_or_else(|| t.q("SELECT MAX(id) FROM departments"));
+    let p = n(&t.ok("product_save", obj! {"name"=>"خط زين","sell"=>6000,"buy"=>4000,"department_id"=>d,"serials"=>strs(serials)}), "id");
+    (d, p)
+}
+
+#[test]
+fn lines_purchase_invoice() {
+    let mut t = T::new("linesbuy");
+    let (d, p) = line(&mut t, &["OLD1", "OLD2"]);
+    let c = t.ok("lines_purchase_check", obj! {"serials"=>strs(&["N1", "old1", "n1", "٣"])});
+    assert_eq!((a(g(&c, "fresh")).len(), a(g(&c, "dups")).len()), (2, 1));
+    let new = obj! {"name"=>"خط آسيا","department_id"=>d,"cur"=>"usd","cost"=>300,"sell"=>500,"serials"=>strs(&["A1"])};
+    let req = obj! {"rid"=>"x1","seller"=>"وكيل","items"=>vec![obj!{"product_id"=>p,"cost"=>5000,"sell"=>7000,"serials"=>strs(&["N1","N2","N3","n3"])}, new.clone()]};
+    let id = t.ok("lines_purchase_save", req.clone());
+    assert_eq!(t.ok("lines_purchase_save", req), id); // إعادة الإرسال لا تكرر الفاتورة
+    assert_eq!((t.q("SELECT main FROM purchases"), t.q("SELECT usd FROM purchases"), t.q("SELECT COUNT(*) FROM purchases")), (15000, 300, 1));
+    // (2×4000 + 3×5000) / 5
+    assert_eq!((t.q("SELECT stock FROM products WHERE name='خط زين'"), t.q("SELECT buy FROM products WHERE name='خط زين'"), t.q("SELECT sell FROM products WHERE name='خط زين'")), (5, 4600, 7000));
+    // سيريال مكرر يلغي الفاتورة كلها، وكذلك مادة جديدة باسم موجود
+    t.no("lines_purchase_save", obj! {"items"=>vec![obj!{"product_id"=>p,"cost"=>1,"serials"=>strs(&["Z1","OLD2"])}]});
+    t.no("lines_purchase_save", obj! {"items"=>vec![new]});
+    t.no("lines_purchase_save", obj! {"items"=>vec![obj!{"product_id"=>p,"cost"=>1,"serials"=>strs(&[])}]});
+    assert_eq!((t.q("SELECT COUNT(*) FROM serials"), t.q("SELECT stock FROM products WHERE name='خط زين'")), (6, 5));
+    assert_eq!(a(&t.ok("purchases", obj! {"q"=>"n2"})).len(), 1);
+    // لا تُلغى بعد بيع خط منها، وتُلغى بعد إرجاعه
+    let i = t.sell(vec![obj! {"id"=>p,"qty"=>1,"serial"=>"N1","price"=>0}]);
+    t.no("purchase_cancel", obj! {"id"=>id.clone()});
+    t.ok("confirm", obj! {"id"=>i});
+    t.no("purchase_cancel", obj! {"id"=>id.clone()});
+    t.ok("invoice_return", obj! {"id"=>i,"full"=>true});
+    t.ok("purchase_cancel", obj! {"id"=>id.clone()});
+    assert_eq!((t.q("SELECT COUNT(*) FROM serials"), t.q("SELECT stock FROM products WHERE name='خط زين'"), t.q("SELECT stock FROM products WHERE name='خط آسيا'")), (2, 2, 0));
+    assert!(s(&a(g(&t.ok("purchase", obj! {"id"=>id}), "items"))[0], "serials").contains("N2"));
+    // الصلاحيات
+    t.ok("purchase_save", obj! {"items"=>vec![obj!{"name"=>"كفر","department_id"=>1,"qty"=>1,"cost"=>1,"sell"=>2}]});
+    t.staff("li", &["lines_purchase"], &[]);
+    t.login("li");
+    t.no("purchase", obj! {"id"=>2});
+    t.no("lines_purchase_save", obj! {"drawer"=>true,"items"=>vec![obj!{"product_id"=>p,"cost"=>1,"serials"=>strs(&["Q"])}]});
+    t.ok("lines_purchase_save", obj! {"items"=>vec![obj!{"product_id"=>p,"cost"=>1,"serials"=>strs(&["Q"])}]});
+}
+
+#[test]
+fn lines_stocktake_states() {
+    let mut t = T::new("linestake");
+    let (d, p) = line(&mut t, &["S1", "S2", "S3", "S4", "S5", "S6"]);
+    let i = t.sell(vec![obj! {"id"=>p,"qty"=>1,"serial"=>"S1"}]);
+    t.ok("confirm", obj! {"id"=>i});
+    t.sell(vec![obj! {"id"=>p,"qty"=>1,"serial"=>"S2"}]); // محجوز
+    t.ok("damaged_move", obj! {"product_id"=>p,"serial"=>"S3","reason"=>"كسر"});
+    assert_eq!(a(&t.ok("stocktake_lines", obj! {"dept"=>d})).len(), 4);
+    let l = t.ok("serials_lookup", obj! {"dept"=>d,"serials"=>strs(&["s1", "S3", "S4", "ZZ"])});
+    assert_eq!(a(&l).iter().map(|x| s(x, "state")).collect::<Vec<_>>(), ["sold", "damaged", "ok", "unknown"]);
+    // S5 بيع بعد مسحه وقبل الحفظ
+    let i = t.sell(vec![obj! {"id"=>p,"qty"=>1,"serial"=>"S5"}]);
+    t.ok("confirm", obj! {"id"=>i});
+    let stock = t.q("SELECT stock FROM products WHERE name='خط زين'");
+    let sh = t.ok("stocktake_lines_save", obj! {"dept"=>d,"serials"=>strs(&["S1", "S3", "s4", "S5", "ZZ"]),"ok"=>strs(&["S4", "s5"])});
+    let r = t.ok("sheet", obj! {"id"=>sh.clone()});
+    let mut st: Vec<String> = a(g(&r, "serials")).iter().map(|x| format!("{}:{}", s(x, "serial"), s(x, "state"))).collect();
+    st.sort();
+    assert_eq!(st, ["S1:sold", "S2:reserved", "S3:damaged", "S4:ok", "S5:sold_after", "S6:missing", "ZZ:unknown"]);
+    assert_eq!(t.q("SELECT stock FROM products WHERE name='خط زين'"), stock);
+    t.no("sheet_apply", obj! {"id"=>sh});
+    t.no("stocktake_lines", obj! {"dept"=>1});
+    t.no("stocktake_lines_save", obj! {"dept"=>d,"serials"=>strs(&[])});
+    t.staff("c", &["stocktake"], &[1]);
+    t.login("c");
+    t.no("stocktake_lines", obj! {"dept"=>d});
+}
+
+#[test]
+fn archive_is_separate() {
+    let mut t = T::new("archive");
+    t.mat("كفر", 10, 5, 3, "main");
+    let it = |name: &str, qty: i64, cost: i64, cur: &str| obj! {"name"=>name,"qty"=>qty,"cost"=>cost,"cur"=>cur,"imei"=>"3591"};
+    let req = obj! {"rid"=>"r","day"=>"2026-11-03","seller"=>"أبو حسن","items"=>vec![it("كفر", 10, 1500, "main"), it("هاتف", 2, 30050, "usd")]};
+    let id = t.ok("archive_save", req.clone());
+    assert_eq!(t.ok("archive_save", req), id);
+    let r = t.ok("archives", obj! {"q"=>"3591","from"=>"2026-11-01","to"=>"2026-11-30"});
+    assert_eq!((n(g(&r, "sum"), "main"), n(g(&r, "sum"), "usd"), s(&a(g(&r, "rows"))[0], "number")), (15000, 60100, "A-20261103-001".to_string()));
+    assert_eq!(a(g(&t.ok("archives", obj! {"from"=>"2026-12-01"}), "rows")).len(), 0);
+    assert_eq!((t.q("SELECT stock FROM products"), t.q("SELECT buy FROM products"), t.q("SELECT COUNT(*) FROM purchases"), t.q("SELECT COUNT(*) FROM products")), (3, 5, 0, 1));
+    assert_eq!(n(&t.ok("shift_open", Value::Null), "count"), 0);
+    t.no("archive_save", obj! {"items"=>vec![it("", 1, 1, "main")]});
+    t.no("archive_save", obj! {"day"=>"غداً","items"=>vec![it("أ", 1, 1, "main")]});
+    t.staff("b", &["archive"], &[]);
+    t.login("b");
+    t.no("archive_cancel", obj! {"id"=>id.clone()});
+    t.login("admin");
+    t.ok("archive_cancel", obj! {"id"=>id});
+    assert_eq!(n(g(&t.ok("archives", Value::Null), "sum"), "n"), 0);
+}
+
+#[test]
+fn return_from_invoice() {
+    let mut t = T::new("invret");
+    let x = t.mat("كفر", 3000, 1000, 20, "main");
+    let y = t.mat("ساعة", 1050, 500, 5, "usd");
+    let i = t.sell(vec![obj! {"id"=>x,"qty"=>5}, obj! {"id"=>y,"qty"=>2}]);
+    let j = t.sell(vec![obj! {"id"=>x,"qty"=>1}]);
+    t.no("invoice_return", obj! {"id"=>i,"full"=>true}); // لم تُحاسب بعد
+    t.ok("confirm", obj! {"id"=>i});
+    t.ok("confirm", obj! {"id"=>j});
+    let sale = |t: &T, inv: i64| t.q(&format!("SELECT MIN(id) FROM sales WHERE invoice_id={inv}"));
+    let (si, sj) = (sale(&t, i), sale(&t, j));
+    t.no("invoice_return", obj! {"id"=>i,"items"=>vec![obj!{"sale_id"=>sj,"qty"=>1}]});
+    t.no("invoice_return", obj! {"id"=>i,"items"=>vec![obj!{"sale_id"=>si,"qty"=>4}, obj!{"sale_id"=>si,"qty"=>4}]});
+    t.no("invoice_return", obj! {"id"=>i,"items"=>strs(&[])});
+    assert_eq!((t.q("SELECT stock FROM products WHERE id=1"), t.q("SELECT COUNT(*) FROM returns")), (14, 0)); // لا يبقى أثر لإرجاع فشل
+    let r = t.ok("invoice_return", obj! {"id"=>i,"items"=>vec![obj!{"sale_id"=>si,"qty"=>2}],"reason"=>"عيب"});
+    assert_eq!((n(&r, "pieces"), n(&r, "main")), (2, 6000));
+    let l = t.ok("customer_invoices", obj! {"name"=>"زبون نقدي","phone"=>""});
+    assert_eq!((a(&l).len(), n(&a(&l)[1], "returned"), n(&a(&l)[1], "qty")), (2, 2, 7));
+    let r = t.ok("invoice_return", obj! {"id"=>i,"full"=>true});
+    assert_eq!((n(&r, "main"), n(&r, "usd")), (9000, 2100));
+    t.no("invoice_return", obj! {"id"=>i,"full"=>true});
+    assert_eq!(a(g(&t.ok("invoice", obj! {"id"=>i}), "history")).len(), 3);
+    let c = t.ok("customers", Value::Null);
+    assert_eq!((n(&a(g(&c, "rows"))[0], "main"), n(&a(g(&c, "rows"))[0], "ret_main")), (18000, 15000));
+    t.staff("v", &["customers"], &[]);
+    t.login("v");
+    t.no("invoice_return", obj! {"id"=>j,"full"=>true});
+}
+
+#[test]
+fn upgrade_from_version_2() {
+    let d = dir("upgrade");
+    let open = || App::open(&d.join("m.db"), &d.join("bk"));
+    let mut t = T(open().unwrap(), String::new());
+    t.1 = s(&t.ok("setup", setup()), "token");
+    line(&mut t, &["K1"]);
+    t.staff("w", &["lines_stock", "purchase"], &[]);
+    t.0.db
+        .batch(
+            "DROP INDEX ix_serials_pu; ALTER TABLE serials DROP COLUMN purchase_id; ALTER TABLE purchase_items DROP COLUMN serials; ALTER TABLE sheets DROP COLUMN is_lines;
+             DROP TABLE sheet_serials; DROP TABLE archive_items; DROP TABLE archives; PRAGMA user_version=2;",
+        )
+        .unwrap();
+    drop(t);
+    let mut t = T(open().unwrap(), String::new());
+    assert_eq!((t.q("PRAGMA user_version"), t.q("SELECT COUNT(*) FROM serials")), (3, 1));
+    assert!(std::fs::read_dir(d.join("bk")).unwrap().any(|f| f.unwrap().file_name().to_string_lossy().contains("before-update")));
+    t.login("w");
+    let p = t.q("SELECT id FROM products");
+    t.ok("lines_purchase_save", obj! {"items"=>vec![obj!{"product_id"=>p,"cost"=>1,"serials"=>strs(&["K2"])}]});
+    t.ok("archives", Value::Null);
+    // نسخة الإصدار القديم تبقى قابلة للاستعادة
+    t.login("admin");
+    let b = t.ok("backup_list", Value::Null);
+    let f = a(g(&b, "files")).iter().map(|x| s(x, "file")).find(|x| x.contains("before-update")).unwrap();
+    t.ok("backup_restore", obj! {"file"=>f});
+    assert_eq!((t.q("PRAGMA user_version"), t.q("SELECT COUNT(*) FROM serials")), (3, 1));
+}
