@@ -1,251 +1,338 @@
-use pos_core::{obj, App};
+use pos_core::{net::Device, obj, App};
 use serde_json::Value;
 
-struct T(App);
+struct T(App, String);
+fn dir(name: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("mizan2-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+fn setup() -> Value {
+    obj! {"store_name"=>"محل","name"=>"مدير","username"=>"admin","password"=>"secret1","currency"=>"د.ع","decimals"=>0}
+}
 impl T {
     fn new(name: &str) -> T {
-        let d = std::env::temp_dir().join(format!("mizan-test-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        let mut t = T(App::open(&d.join("m.db"), &d.join("bk")).unwrap());
-        t.ok("setup", obj! {"shop_name"=>"محل","name"=>"مدير","username"=>"admin","password"=>"secret1","currency"=>"د.ع","decimals"=>0});
+        let d = dir(name);
+        let mut t = T(App::open(&d.join("m.db"), &d.join("bk")).unwrap(), String::new());
+        t.1 = s(&t.ok("setup", setup()), "token");
         t
     }
     fn ok(&mut self, a: &str, p: Value) -> Value {
-        self.0.call(a, &p).unwrap_or_else(|e| panic!("{a}: {e}"))
+        self.0.call(&self.1, a, &p, false).unwrap_or_else(|e| panic!("{a}: {e}"))
     }
     fn no(&mut self, a: &str, p: Value) -> String {
-        match self.0.call(a, &p) {
+        match self.0.call(&self.1, a, &p, false) {
             Ok(v) => panic!("{a} should fail, got {v}"),
-            Err(e) => e,
+            Err(e) => {
+                assert!(!e.contains("قاعدة البيانات"), "{a}: {e}");
+                e
+            }
         }
     }
     fn login(&mut self, u: &str) {
-        self.ok("login", obj! {"username"=>u,"password"=>"secret1"});
+        self.1 = s(&self.ok("login", obj! {"username"=>u,"password"=>"secret1"}), "token");
     }
-    fn staff(&mut self, u: &str, perms: &[&str], dep: i64) -> i64 {
+    fn staff(&mut self, u: &str, perms: &[&str], depts: &[i64]) -> i64 {
         let perms: Vec<Value> = perms.iter().map(|x| Value::from(*x)).collect();
-        self.ok("user_save", obj! {"name"=>u,"username"=>u,"password"=>"secret1","perms"=>perms,"department_id"=>dep}).as_i64().unwrap()
+        let depts: Vec<Value> = depts.iter().map(|x| Value::from(*x)).collect();
+        self.ok("account_save", obj! {"name"=>u,"username"=>u,"password"=>"secret1","perms"=>perms,"depts"=>depts}).as_i64().unwrap()
     }
-    fn qty(&self, id: i64) -> i64 {
-        self.0.db.int("SELECT qty FROM products WHERE id=?", &[Value::from(id)]).unwrap()
+    fn mat(&mut self, name: &str, sell: i64, buy: i64, stock: i64, cur: &str) -> i64 {
+        n(&self.ok("product_save", obj! {"name"=>name,"sell"=>sell,"buy"=>buy,"stock"=>stock,"cur"=>cur,"department_id"=>1}), "id")
     }
-    fn product(&mut self, name: &str, kind: &str, price: i64, cost: i64, qty: i64) -> i64 {
-        self.ok("product_save", obj! {"name"=>name,"kind"=>kind,"price"=>price,"cost"=>cost,"qty"=>qty,"department_id"=>1,"markup"=>10}).as_i64().unwrap()
+    fn q(&self, sql: &str) -> i64 {
+        self.0.db.int(sql, &[]).unwrap()
+    }
+    fn sell(&mut self, items: Vec<Value>) -> i64 {
+        n(&self.ok("checkout", obj! {"items"=>items}), "id")
     }
 }
-fn arr(v: Vec<Value>) -> Value {
-    Value::from(v)
+fn s(v: &Value, k: &str) -> String {
+    v.get(k).and_then(|x| x.as_str()).unwrap_or_else(|| panic!("no {k} in {v}")).to_string()
 }
 fn n(v: &Value, k: &str) -> i64 {
     v.get(k).and_then(|x| x.as_i64()).unwrap_or_else(|| panic!("no {k} in {v}"))
 }
-fn today() -> Value {
-    obj! {"from"=>"2000-01-01","to"=>"2999-01-01"}
+fn g<'a>(v: &'a Value, k: &str) -> &'a Value {
+    v.get(k).unwrap()
+}
+fn a(v: &Value) -> &Vec<Value> {
+    v.as_array().unwrap()
 }
 
 #[test]
-fn sale_pay_return_profit() {
+fn sale_reserve_confirm_return_shift() {
     let mut t = T::new("sale");
-    let a = t.product("كفر", "normal", 1000, 600, 10);
-    let inv = t.ok("sale_create", obj! {"items"=>arr(vec![obj!{"product_id"=>a,"qty"=>3}]),"discount"=>1,"pay"=>true,"received"=>5000});
-    assert_eq!((n(&inv, "total"), t.qty(a)), (2999, 7));
-    let item = inv.get("items").unwrap().as_array().unwrap()[0].clone();
-    let mut back = 0;
-    for _ in 0..3 {
-        let r = t.ok("return_save", obj! {"invoice_id"=>n(&inv,"id"),"restock"=>true,"items"=>arr(vec![obj!{"item_id"=>n(&item,"id"),"qty"=>1}])});
-        back += n(&r, "total");
-    }
-    assert_eq!((back, t.qty(a)), (2999, 10));
-    t.no("return_save", obj! {"invoice_id"=>n(&inv,"id"),"restock"=>true,"items"=>arr(vec![obj!{"item_id"=>n(&item,"id"),"qty"=>1}])});
-    let r = t.ok("report", today());
-    assert_eq!((n(&r, "profit"), n(&r, "drawer")), (0, 0));
-    // بيع ثم إرجاع تالف: الكلفة تبقى خسارة
-    let inv = t.ok("sale_create", obj! {"items"=>arr(vec![obj!{"product_id"=>a,"qty"=>2}]),"pay"=>true});
-    let item = inv.get("items").unwrap().as_array().unwrap()[0].clone();
-    t.ok("return_save", obj! {"invoice_id"=>n(&inv,"id"),"items"=>arr(vec![obj!{"item_id"=>n(&item,"id"),"qty"=>1}])});
-    let r = t.ok("report", today());
-    assert_eq!((n(&r, "profit"), t.qty(a)), (1000 - 1200, 8));
+    let x = t.mat("كفر", 8000, 3000, 10, "main");
+    let y = t.mat("هاتف", 35000, 30000, 2, "usd");
+    t.ok("product_save", obj! {"id"=>x,"name"=>"كفر","sell"=>8000,"buy"=>3000,"stock"=>10,"department_id"=>1,"extra"=>vec![obj!{"label"=>"جملة","price"=>7000}]});
+    t.no("checkout", obj! {"items"=>vec![obj!{"id"=>x,"qty"=>1,"price"=>9000}]});
+    t.no("checkout", obj! {"items"=>vec![obj!{"id"=>x,"qty"=>1,"list"=>6000}]});
+    t.no("checkout", obj! {"items"=>vec![obj!{"id"=>x,"qty"=>2}, obj!{"id"=>y,"qty"=>3}]});
+    assert_eq!(t.q("SELECT SUM(reserved) FROM products"), 0);
+    let i = t.sell(vec![obj! {"id"=>x,"qty"=>3,"list"=>7000,"price"=>6500}, obj! {"id"=>y,"qty"=>1}]);
+    assert_eq!((t.q("SELECT stock FROM products WHERE id=1"), t.q("SELECT reserved FROM products WHERE id=1")), (10, 3));
+    let p = t.ok("pending", Value::Null);
+    let it = a(g(&a(&p)[0], "items"))[0].clone();
+    t.ok("item_remove", obj! {"id"=>n(&it,"id"),"qty"=>1});
+    t.no("confirm", obj! {"id"=>i,"main"=>19500,"usd"=>35000});
+    let inv = t.ok("confirm", obj! {"id"=>i,"main"=>13000,"usd"=>35000,"received"=>15000});
+    assert_eq!((n(&inv, "main"), n(&inv, "usd")), (13000, 35000));
+    t.no("confirm", obj! {"id"=>i});
+    assert_eq!((t.q("SELECT stock FROM products WHERE id=1"), t.q("SELECT reserved FROM products WHERE id=1")), (8, 0));
+    t.ok("return_save", obj! {"sale_id"=>n(&it,"id"),"qty"=>1,"reason"=>"عيب"});
+    t.no("return_save", obj! {"sale_id"=>n(&it,"id"),"qty"=>2});
+    t.ok("purchase_save", obj! {"drawer"=>true,"items"=>vec![obj!{"product_id"=>x,"qty"=>9,"cost"=>4000}]});
+    assert_eq!((t.q("SELECT stock FROM products WHERE id=1"), t.q("SELECT buy FROM products WHERE id=1")), (18, 3500));
+    let c = t.ok("customers", Value::Null);
+    let r = &a(g(&c, "rows"))[0];
+    assert_eq!((n(r, "main"), n(r, "ret_main")), (13000, 6500));
+    let d = t.ok("shift_open", Value::Null);
+    assert_eq!((n(g(&d, "in"), "main"), n(g(&d, "out"), "main"), n(g(&d, "in"), "usd")), (13000, 42500, 35000));
+    let sh = t.ok("shift_close", obj! {"counted_main"=>100});
+    t.no("shift_close", Value::Null);
+    let d = t.ok("shift", obj! {"id"=>sh});
+    assert_eq!((a(g(&d, "invoices")).len(), a(g(&d, "returns")).len(), a(g(&d, "purchases")).len()), (1, 1, 1));
+    assert_eq!(a(g(&t.ok("shifts", Value::Null), "rows")).len(), 1);
+    let l = t.ok("sales_log", obj! {"dept"=>1});
+    assert_eq!((n(&a(g(&l, "rows"))[0], "main"), n(&a(g(&l, "rows"))[0], "profit_main")), (6500, 3500));
+    t.no("purchase_cancel", obj! {"id"=>1}); // داخل وردية مغلقة
 }
 
 #[test]
-fn failed_sale_changes_nothing() {
-    let mut t = T::new("atomic");
-    let a = t.product("أ", "normal", 10, 5, 5);
-    let b = t.product("ب", "normal", 10, 5, 1);
-    let e = t.no("sale_create", obj! {"items"=>arr(vec![obj!{"product_id"=>a,"qty"=>2},obj!{"product_id"=>b,"qty"=>2}])});
-    assert!(e.contains('ب'));
-    assert_eq!((t.qty(a), t.qty(b)), (5, 1));
-    t.no("sale_create", obj! {"items"=>arr(vec![obj!{"product_id"=>a,"qty"=>-2}])});
-    t.no("sale_create", obj! {"items"=>arr(vec![obj!{"product_id"=>a,"qty"=>1}]),"discount"=>11});
-    t.no("sale_create", obj! {"items"=>arr(vec![obj!{"product_id"=>a,"qty"=>1}]),"pay"=>true,"received"=>9});
-    assert_eq!(t.qty(a), 5);
-    assert_eq!(t.0.db.int("SELECT COUNT(*) FROM invoices", &[]).unwrap(), 0);
-}
-
-#[test]
-fn pending_cancel_and_bell() {
-    let mut t = T::new("pending");
-    let a = t.product("أ", "normal", 10, 5, 5);
-    t.staff("ali", &["pos"], 1);
+fn cancel_and_bell_and_rid() {
+    let mut t = T::new("cancel");
+    let x = t.mat("أ", 10, 5, 5, "main");
+    t.staff("ali", &["sell"], &[1]);
     t.login("ali");
-    let sale = obj! {"items"=>arr(vec![obj!{"product_id"=>a,"qty"=>2}])};
-    let i1 = t.ok("sale_create", sale.clone());
-    let i2 = t.ok("sale_create", sale);
-    assert_eq!(t.qty(a), 1);
-    t.no("sale_pay", obj! {"id"=>n(&i1,"id")});
-    t.ok("sale_cancel", obj! {"id"=>n(&i2,"id")});
-    assert_eq!(t.qty(a), 3);
+    let p = obj! {"rid"=>"r1","items"=>vec![obj!{"id"=>x,"qty"=>2}]};
+    let i1 = t.ok("checkout", p.clone());
+    assert_eq!(n(&t.ok("checkout", p), "id"), n(&i1, "id"));
+    assert_eq!(t.q("SELECT reserved FROM products"), 2);
+    let i2 = t.sell(vec![obj! {"id"=>x,"qty"=>3}]);
+    t.no("checkout", obj! {"items"=>vec![obj!{"id"=>x,"qty"=>1}]});
+    t.no("cancel", obj! {"id"=>i2});
     t.login("admin");
-    t.no("sale_pay", obj! {"id"=>n(&i2,"id")});
-    t.ok("sale_pay", obj! {"id"=>n(&i1,"id")});
-    t.no("sale_pay", obj! {"id"=>n(&i1,"id")});
-    t.no("sale_cancel", obj! {"id"=>n(&i1,"id")});
+    t.no("product_delete", obj! {"id"=>x});
+    t.ok("cancel", obj! {"id"=>i2});
+    t.no("confirm", obj! {"id"=>i2});
+    t.ok("confirm", obj! {"id"=>n(&i1,"id")});
+    assert_eq!((t.q("SELECT stock FROM products"), t.q("SELECT reserved FROM products")), (3, 0));
     t.login("ali");
-    let b = t.ok("notices", Value::Null);
-    assert_eq!(b.get("paid").unwrap().as_array().unwrap().len(), 1);
-    t.ok("notices_seen", Value::Null);
-    assert_eq!(t.ok("notices", Value::Null).get("paid").unwrap().as_array().unwrap().len(), 0);
+    assert_eq!(n(&t.ok("pulse", Value::Null), "unread"), 2);
+    assert_eq!(a(&t.ok("bell", Value::Null)).len(), 2);
+    t.ok("bell_read", Value::Null);
+    assert_eq!(n(&t.ok("pulse", Value::Null), "unread"), 0);
 }
 
 #[test]
-fn serial_lines() {
-    let mut t = T::new("serial");
-    let l = t.product("خطوط", "serial", 5000, 3000, 0);
-    let codes: Vec<Value> = (0..120).map(|i| Value::from(format!("89964{i:05}"))).chain([Value::from("8996400001")]).collect();
-    let r = t.ok("serials_add", obj! {"product_id"=>l,"serials"=>arr(codes),"cost"=>3000});
-    assert_eq!((n(&r, "added"), t.qty(l)), (120, 120));
-    let f = t.ok("lookup", obj! {"code"=>"8996400007"});
-    let sid = n(f.get("serial").unwrap(), "id");
-    let it = obj! {"product_id"=>l,"serial_id"=>sid};
-    t.no("sale_create", obj! {"items"=>arr(vec![it.clone(), it.clone()])});
-    assert_eq!(t.qty(l), 120);
-    let inv = t.ok("sale_create", obj! {"items"=>arr(vec![it.clone()]),"pay"=>true});
-    assert_eq!(t.qty(l), 119);
-    t.no("sale_create", obj! {"items"=>arr(vec![it])});
-    t.no("lookup", obj! {"code"=>"8996400007"});
-    // اشتراه المحل من جديد، ثم محاولة إرجاع الفاتورة القديمة للمخزن
-    t.ok("purchase_save", obj! {"items"=>arr(vec![obj!{"product_id"=>l,"cost"=>2000,"serials"=>arr(vec![Value::from("8996400007")])}])});
-    assert_eq!(t.qty(l), 120);
-    let item = n(&inv.get("items").unwrap().as_array().unwrap()[0], "id");
-    t.no("return_save", obj! {"invoice_id"=>n(&inv,"id"),"restock"=>true,"items"=>arr(vec![obj!{"item_id"=>item,"qty"=>1}])});
-    assert_eq!(t.qty(l), 120);
+fn debts() {
+    let mut t = T::new("debt");
+    let x = t.mat("أ", 1000, 5, 5, "main");
+    t.no("checkout", obj! {"method"=>"credit","items"=>vec![obj!{"id"=>x,"qty"=>2}]});
+    let i = t.ok("checkout", obj! {"method"=>"credit","customer"=>"حسن","phone"=>"٠٧٧٠","items"=>vec![obj!{"id"=>x,"qty"=>2},obj!{"id"=>x,"qty"=>1,"price"=>500}]});
+    t.ok("confirm", obj! {"id"=>n(&i,"id")});
+    assert_eq!(n(g(&t.ok("debts", Value::Null), "total"), "main"), 2500);
+    t.no("debt_pay", obj! {"name"=>"حسن","phone"=>"0770","amount"=>2501});
+    t.no("debt_pay", obj! {"name"=>"حسن","phone"=>"0770","amount"=>1,"cur"=>"usd"});
+    t.ok("debt_pay", obj! {"name"=>" حسن ","phone"=>"0770","amount"=>2200,"drawer"=>true});
+    assert_eq!(n(&a(g(&t.ok("debts", Value::Null), "rows"))[0], "main"), 300);
+    assert_eq!(n(g(&t.ok("shift_open", Value::Null), "in"), "main"), 2200);
+    assert_eq!(a(g(&t.ok("debt_person", obj! {"name"=>"حسن","phone"=>"0770"}), "items")).len(), 2);
 }
 
 #[test]
-fn wallets() {
-    let mut t = T::new("wallet");
-    let c = t.product("آسيا", "balance", 0, 0, 100_000);
-    let d2 = t.ok("department_save", obj! {"name"=>"قسم ثاني"}).as_i64().unwrap();
-    let ali = t.staff("ali", &["pos", "cashier"], 1);
-    let far = t.staff("far", &["pos"], d2);
-    t.staff("boss", &["wallets"], 1);
-    t.login("boss");
-    t.no("wallet_allocate", obj! {"product_id"=>c,"user_id"=>far,"amount"=>1000});
-    t.no("wallet_allocate", obj! {"product_id"=>c,"user_id"=>ali,"amount"=>200_000});
-    t.ok("wallet_allocate", obj! {"product_id"=>c,"user_id"=>ali,"amount"=>30_000});
-    t.no("wallet_allocate", obj! {"product_id"=>c,"user_id"=>ali,"amount"=>-31_000});
-    assert_eq!(t.qty(c), 70_000);
+fn lines_and_damaged() {
+    let mut t = T::new("lines");
+    let d = t.ok("department_save", obj! {"name"=>"الخطوط","is_lines"=>true}).as_i64().unwrap();
+    let l = n(&t.ok("product_save", obj! {"name"=>"خط","sell"=>5000,"buy"=>3000,"department_id"=>d}), "id");
+    let codes: Vec<Value> = (0..150).map(|i| Value::from(format!("8996{i:04}"))).chain(["٨٩٩٦0001".into()]).collect();
+    let r = t.ok("serials_add", obj! {"product_id"=>l,"serials"=>codes});
+    assert_eq!((n(&r, "added"), a(g(&r, "dups")).len(), t.q("SELECT stock FROM products")), (150, 1, 150));
+    let it = |c: &str| obj! {"id"=>l,"serial"=>c};
+    t.no("checkout", obj! {"items"=>vec![it("89960005"), it("89960005")]});
+    t.no("checkout", obj! {"items"=>vec![it("x")]});
+    let i = t.sell(vec![it("89960005"), it("89960006")]);
+    t.no("checkout", obj! {"items"=>vec![it("89960005")]});
+    t.ok("item_remove", obj! {"id"=>1,"qty"=>1});
+    t.ok("confirm", obj! {"id"=>i});
+    assert_eq!(t.q("SELECT COUNT(*) FROM serials WHERE status='in_stock'"), 149);
+    t.ok("return_save", obj! {"sale_id"=>2,"qty"=>1});
+    assert_eq!((t.q("SELECT COUNT(*) FROM serials WHERE status='in_stock'"), t.q("SELECT stock FROM products")), (150, 150));
+    t.no("damaged_move", obj! {"product_id"=>l,"reason"=>"كسر"});
+    t.ok("damaged_move", obj! {"product_id"=>l,"reason"=>"كسر","serial"=>"89960009"});
+    assert_eq!((t.q("SELECT stock FROM products"), t.q("SELECT damaged FROM products")), (149, 1));
+    t.ok("damaged_move", obj! {"product_id"=>l,"reason"=>"تصليح","serial"=>"89960009","dir"=>"restore"});
+    t.ok("damaged", Value::Null);
+    assert_eq!(n(&a(&t.ok("lines", Value::Null))[0], "in_stock"), 150);
+    assert_eq!(a(&t.ok("serials", obj! {"q"=>"0006"})).len(), 1);
+    t.no("department_save", obj! {"id"=>d,"do"=>"lines"});
+    t.ok("serial_delete", obj! {"id"=>1});
+    assert_eq!(t.q("SELECT stock FROM products"), 149);
+    let p = t.ok("pos", obj! {"lines"=>true});
+    assert_eq!(a(g(&p, "serials")).len(), 149);
+}
+
+#[test]
+fn balances() {
+    let mut t = T::new("bal");
+    let c = t.ok("balance_action", obj! {"do"=>"create","name"=>"شحن","department_id"=>1,"amount"=>100_000,"markup"=>1050}).as_i64().unwrap();
+    let d2 = t.ok("department_save", obj! {"name"=>"ثاني"}).as_i64().unwrap();
+    let ali = t.staff("ali", &["sell"], &[1]);
+    let far = t.staff("far", &["sell"], &[d2]);
+    t.no("balance_action", obj! {"do"=>"allocate","id"=>c,"user_id"=>far,"amount"=>10});
+    t.no("balance_action", obj! {"do"=>"allocate","id"=>c,"user_id"=>ali,"amount"=>100_001});
+    t.ok("balance_action", obj! {"do"=>"allocate","id"=>c,"user_id"=>ali,"amount"=>30_000});
+    t.no("balance_action", obj! {"do"=>"withdraw","id"=>c,"user_id"=>ali,"amount"=>30_001});
+    t.no("account_state", obj! {"id"=>ali,"delete"=>true});
     t.login("ali");
-    t.no("sale_create", obj! {"items"=>arr(vec![obj!{"product_id"=>c,"amount"=>10_000}]),"pay"=>true}); // بلا ملاحظة
-    t.no("sale_create", obj! {"items"=>arr(vec![obj!{"product_id"=>c,"amount"=>10_000,"note"=>"x","price"=>10_500}])}); // أقل من الربح
-    t.no("sale_create", obj! {"items"=>arr(vec![obj!{"product_id"=>c,"amount"=>40_000,"note"=>"x"}])});
-    let inv = t.ok("sale_create", obj! {"items"=>arr(vec![obj!{"product_id"=>c,"amount"=>10_000,"note"=>"0770"}]),"pay"=>true});
-    assert_eq!(n(&inv, "total"), 11_000);
+    t.no("sell_balance", obj! {"id"=>c,"amount"=>100});
+    t.no("sell_balance", obj! {"id"=>c,"amount"=>30_001,"note"=>"x"});
+    let r = t.ok("sell_balance", obj! {"id"=>c,"amount"=>10_000,"note"=>"0770"});
+    assert_eq!(n(&r, "price"), 11_050);
+    let r2 = t.ok("sell_balance", obj! {"id"=>c,"amount"=>5_000,"note"=>"0770"});
     t.login("admin");
-    let bal = |t: &T| t.0.db.int("SELECT balance FROM wallets WHERE user_id=?", &[Value::from(ali)]).unwrap();
-    assert_eq!(bal(&t), 20_000);
-    assert_eq!(n(&t.ok("report", today()), "profit"), 1000);
-    let item = n(&inv.get("items").unwrap().as_array().unwrap()[0], "id");
-    t.ok("return_save", obj! {"invoice_id"=>n(&inv,"id"),"restock"=>true,"items"=>arr(vec![obj!{"item_id"=>item,"qty"=>1}])});
-    assert_eq!(bal(&t), 30_000);
+    t.ok("cancel", obj! {"id"=>n(&r2,"id")});
+    t.ok("confirm", obj! {"id"=>n(&r,"id")});
+    let b = t.ok("balances", Value::Null);
+    let w = &a(&b)[0];
+    assert_eq!((n(w, "pool"), n(w, "balance"), n(w, "sold"), n(w, "profit"), n(w, "held")), (70_000, 20_000, 10_000, 1050, 0));
+    assert_eq!(a(&t.ok("balance_ledger", Value::Null)).len(), 5);
+    t.no("balance_action", obj! {"do"=>"delete","id"=>c});
 }
 
 #[test]
-fn purchase_average_and_new() {
-    let mut t = T::new("purchase");
-    let a = t.product("أ", "normal", 100, 60, 10);
-    let r = t.ok("purchase_save", obj! {"seller_name"=>"أحمد","items"=>arr(vec![
-        obj!{"product_id"=>a,"qty"=>10,"cost"=>80},
-        obj!{"new"=>obj!{"name"=>"هاتف مستعمل","kind"=>"serial","condition"=>"used","price"=>500,"department_id"=>1},"cost"=>300,"serials"=>arr(vec![Value::from("IMEI1")])}])});
-    assert_eq!(n(&r, "total"), 1100);
-    assert_eq!(t.0.db.int("SELECT cost FROM products WHERE id=?", &[Value::from(a)]).unwrap(), 70);
-    assert_eq!(n(t.ok("lookup", obj! {"code"=>"IMEI1"}).get("product").unwrap(), "qty"), 1);
+fn purchases_used_and_cancel() {
+    let mut t = T::new("pur");
+    let x = t.mat("هاتف", 500, 300, 1, "usd");
+    let p = t.ok("purchase_save", obj! {"rid"=>"z","seller"=>"محمد","items"=>vec![
+        obj!{"product_id"=>x,"qty"=>1,"cost"=>200,"used"=>true,"sell"=>250,"imei"=>"٣٥٦"},
+        obj!{"name"=>"سماعة","department_id"=>1,"qty"=>2,"cost"=>10,"sell"=>20}]});
+    assert_eq!(t.ok("purchase_save", obj! {"rid"=>"z","items"=>vec![obj!{"product_id"=>x,"qty"=>1,"cost"=>1}]}), p);
+    assert_eq!(t.q("SELECT stock FROM products WHERE name='هاتف (مستعمل)' AND cur='usd' AND sell=250"), 1);
+    assert_eq!(a(&t.ok("purchases", obj! {"q"=>"356"})).len(), 1);
+    t.ok("purchase", obj! {"id"=>p.clone()});
+    t.ok("purchase_cancel", obj! {"id"=>p});
+    assert_eq!(t.q("SELECT SUM(stock) FROM products"), 1);
+    t.ok("purchase_data", Value::Null);
 }
 
 #[test]
 fn stocktake() {
     let mut t = T::new("take");
-    let a = t.product("أ", "normal", 100, 60, 10);
-    let b = t.product("ب", "normal", 100, 60, 4);
-    let l = t.product("خط", "serial", 100, 60, 0);
-    t.ok("serials_add", obj! {"product_id"=>l,"serials"=>arr(vec!["s1".into(), "s2".into()])});
-    t.ok("product_save", obj! {"id"=>a,"name"=>"أ","kind"=>"normal","barcode"=>"111","department_id"=>1,"price"=>100});
-    let id = n(&t.ok("stocktake_open", obj! {"department_id"=>1}), "id");
-    for _ in 0..3 { t.ok("stocktake_scan", obj! {"id"=>id,"code"=>"111"}); }
-    t.ok("stocktake_scan", obj! {"id"=>id,"code"=>"s1"});
-    t.no("stocktake_scan", obj! {"id"=>id,"code"=>"s1"});
-    t.ok("stocktake_set", obj! {"id"=>id,"product_id"=>a,"counted"=>8});
-    t.ok("stocktake_close", obj! {"id"=>id,"apply"=>true});
-    assert_eq!((t.qty(a), t.qty(b), t.qty(l)), (8, 4, 1));
-    t.no("stocktake_scan", obj! {"id"=>id,"code"=>"111"});
+    let x = t.mat("أ", 10, 5, 10, "main");
+    t.mat("ب", 10, 5, 4, "main");
+    let sh = t.ok("stocktake_save", obj! {"dept"=>1,"items"=>vec![obj!{"id"=>x,"actual"=>8}]});
+    let i = t.sell(vec![obj! {"id"=>x,"qty"=>3}]);
+    t.ok("confirm", obj! {"id"=>i});
+    t.ok("sheet_apply", obj! {"id"=>sh.clone()});
+    assert_eq!((t.q("SELECT stock FROM products WHERE id=1"), t.q("SELECT stock FROM products WHERE id=2")), (5, 4));
+    t.no("sheet_apply", obj! {"id"=>sh});
+    t.ok("sheets", Value::Null);
 }
 
 #[test]
-fn accounts_and_permissions() {
-    let mut t = T::new("users");
-    let a = t.product("أ", "normal", 100, 60, 10);
-    t.no("setup", obj! {"shop_name"=>"x","name"=>"x","username"=>"x","password"=>"secret1","currency"=>"x"});
-    let hr = t.staff("hr", &["users"], 1);
-    let cash = t.staff("cash", &["cashier"], 1);
-    t.no("user_save", obj! {"id"=>1,"name"=>"m","username"=>"admin","admin"=>false}); // آخر مدير
-    t.login("hr");
-    t.no("user_save", obj! {"id"=>hr,"name"=>"hr","username"=>"hr","admin"=>true});
-    t.no("user_save", obj! {"id"=>hr,"name"=>"hr","username"=>"hr","perms"=>arr(vec!["reports".into()])});
-    t.no("user_save", obj! {"id"=>1,"name"=>"m","username"=>"admin","password"=>"hacked1"});
-    t.no("user_save", obj! {"id"=>cash,"name"=>"c","username"=>"cash","password"=>"hacked1"});
-    for act in ["report", "product_save", "stock_adjust", "return_save", "purchase_save", "wallets", "backup_now", "backup_restore", "settings_save", "sale_create"] {
-        t.no(act, obj! {"id"=>a,"name"=>"x","delta"=>5});
+fn permissions_departments_materials() {
+    let mut t = T::new("perm");
+    let d2 = t.ok("department_save", obj! {"name"=>"ثاني"}).as_i64().unwrap();
+    let x = t.mat("أ", 10, 5, 10, "main");
+    t.no("setup", setup());
+    let img = "data:image/png;base64,AAAA";
+    t.ok("product_save", obj! {"id"=>x,"name"=>"أ","sell"=>10,"stock"=>10,"department_id"=>1,"image"=>img});
+    assert_eq!(s(&t.ok("images", obj! {"ids"=>vec![x]}), "1"), img);
+    t.staff("far", &["sell"], &[d2]);
+    let zero = t.staff("zero", &[], &[]);
+    t.login("far");
+    assert_eq!(a(g(&t.ok("pos", Value::Null), "products")).len(), 0);
+    t.no("checkout", obj! {"items"=>vec![obj!{"id"=>x,"qty"=>1}]});
+    t.login("zero");
+    for act in ["accounts", "account_save", "account_state", "network", "network_save", "backup_now", "backup_list", "backup_restore", "reset", "settings_save", "department_save",
+        "materials", "product", "product_save", "product_delete", "inventory", "lines", "serials", "serials_add", "serial_delete", "damaged", "damaged_move", "stocktake", "stocktake_save",
+        "sheets", "sheet", "sheet_apply", "balances", "balance_ledger", "balance_action", "pos", "checkout", "sell_balance", "pending", "confirm", "cancel", "item_remove", "cashier_note",
+        "returnable", "return_save", "returns", "shift_open", "shift_close", "shifts", "shift", "customers", "customer_invoices", "debts", "debt_person", "debt_pay", "purchase_data",
+        "purchase_save", "purchase", "purchases", "purchase_cancel", "sales_log"] {
+        let e = t.no(act, obj! {"id"=>1,"name"=>"x","department_id"=>1,"word"=>"RESET"});
+        assert!(e.contains("صلاحية") || e.contains("للمدير"), "{act}: {e}");
     }
-    let list = t.ok("products", Value::Null);
-    assert!(list.as_array().unwrap()[0].get("cost").is_none());
+    let old = t.1.clone();
     t.login("admin");
-    t.staff("s", &["pos"], 1);
-    t.login("s");
-    t.no("sale_create", obj! {"items"=>arr(vec![obj!{"product_id"=>a,"qty"=>1,"price"=>1}])});
-    t.no("sale_create", obj! {"items"=>arr(vec![obj!{"product_id"=>a,"qty"=>1}]),"discount"=>5});
-    t.ok("logout", Value::Null);
-    t.no("products", Value::Null);
+    t.no("account_state", obj! {"id"=>1});
+    t.ok("account_state", obj! {"id"=>zero});
+    assert!(t.0.call(&old, "pulse", &Value::Null, false).is_err());
+    t.ok("materials", obj! {"q"=>"أ"});
+    t.ok("inventory", Value::Null);
+    t.ok("department_save", obj! {"id"=>1,"do"=>"delete"});
+    assert_eq!(t.q("SELECT department_id FROM products"), d2);
+    t.ok("reset", obj! {"word"=>"RESET"});
+    assert_eq!((t.q("SELECT COUNT(*) FROM products"), t.q("SELECT COUNT(*) FROM users")), (0, 1));
 }
 
 #[test]
-fn backup_restore_recover() {
-    let mut t = T::new("backup");
-    let a = t.product("أ", "normal", 100, 60, 10);
+fn backup_and_recover() {
+    let mut t = T::new("bk");
+    t.mat("أ", 10, 5, 10, "main");
     let f = t.ok("backup_now", Value::Null);
-    t.ok("stock_adjust", obj! {"id"=>a,"delta"=>5});
-    assert_eq!(t.qty(a), 15);
+    t.mat("ب", 10, 5, 10, "main");
     t.no("backup_restore", obj! {"file"=>"../m.db"});
     t.ok("backup_restore", obj! {"file"=>f});
-    assert_eq!(t.qty(a), 10);
-    t.no("products", Value::Null); // خرج من الحساب
-    t.login("admin");
-    t.ok("stock_adjust", obj! {"id"=>a,"delta"=>1});
-    t.no("recover", obj! {"code"=>"0000-0000","password"=>"newpass1"});
-    for _ in 0..4 { t.no("login", obj! {"username"=>"admin","password"=>"bad"}); }
-    assert!(t.no("login", obj! {"username"=>"admin","password"=>"secret1"}).contains("انتظر"));
+    assert_eq!(t.q("SELECT COUNT(*) FROM products"), 1);
+    t.no("pulse", Value::Null);
+    for _ in 0..5 { t.no("login", obj! {"username"=>"admin","password"=>"bad"}); }
+    assert!(t.no("login", obj! {"username"=>"Admin","password"=>"secret1"}).contains("انتظر"));
+    let d = dir("rec");
+    let mut t = T(App::open(&d.join("m.db"), &d.join("bk")).unwrap(), String::new());
+    let c = s(&t.ok("setup", setup()), "recovery");
+    t.ok("recover", obj! {"code"=>c.to_lowercase(),"password"=>"newpass"});
+    t.no("recover", obj! {"code"=>c,"password"=>"newpass"});
+    t.ok("login", obj! {"username"=>"admin","password"=>"newpass"});
 }
 
 #[test]
-fn recovery_code_works_once() {
-    let d = std::env::temp_dir().join(format!("mizan-test-{}-rec", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    let mut t = T(App::open(&d.join("m.db"), &d.join("bk")).unwrap());
-    let r = t.ok("setup", obj! {"shop_name"=>"محل","name"=>"مدير","username"=>"admin","password"=>"secret1","currency"=>"د.ع"});
-    let code = r.get("recovery").unwrap().as_str().unwrap().to_string();
-    t.ok("logout", Value::Null);
-    t.ok("recover", obj! {"code"=>code.to_lowercase(),"password"=>"newpass1"});
-    t.no("recover", obj! {"code"=>code,"password"=>"newpass2"});
-    t.ok("login", obj! {"username"=>"admin","password"=>"newpass1"});
+fn two_computers() {
+    let (d1, d2) = (dir("net1"), dir("net2"));
+    let port = 40000 + (std::process::id() % 20000) as u16;
+    let main = Device::open(&d1, &d1.join("bk"), port).unwrap();
+    let tok = s(&main.call("", "setup", &setup()).unwrap(), "token");
+    let m = |act: &str, p: Value| main.call(&tok, act, &p);
+    let pid = n(&m("product_save", obj! {"name"=>"أ","sell"=>1000,"stock"=>5,"department_id"=>1}).unwrap(), "id");
+    m("account_save", obj! {"name"=>"علي","username"=>"ali","password"=>"secret1","perms"=>vec![Value::from("sell")]}).unwrap();
+    let pc = Device::open(&d2, &d2.join("bk"), port).unwrap();
+    let code = s(&m("network", Value::Null).unwrap(), "code");
+    let to = |c: &str| obj! {"addr"=>"127.0.0.1","code"=>c};
+    assert!(pc.call("", "device_connect", &to(&code)).is_err()); // الشبكة متوقفة
+    let v = m("network_save", obj! {"on"=>true}).unwrap();
+    assert_eq!(s(&v, "error"), "");
+    assert!(pc.call("", "device_connect", &to("AAAA-AAAA-AAAA-AAAA")).unwrap_err().contains("غير صحيح"));
+    pc.call("", "device_connect", &to(&code.to_lowercase())).unwrap();
+    // يبقى مربوطاً بعد إعادة التشغيل
+    drop(pc);
+    let pc = Device::open(&d2, &d2.join("bk"), port).unwrap();
+    let b = pc.call("", "boot", &Value::Null).unwrap();
+    assert_eq!((s(&b, "client"), s(g(&b, "settings"), "store_name")), ("127.0.0.1".into(), "محل".into()));
+    let ali = s(&pc.call("", "login", &obj! {"username"=>"ali","password"=>"secret1"}).unwrap(), "token");
+    for act in ["reset", "recover", "network", "backup_list", "setup"] {
+        assert!(pc.call(&tok, act, &obj! {"word"=>"RESET"}).unwrap_err().contains("الرئيسية"));
+    }
+    // بائعان على جهازين يتسابقان على آخر القطع: يُباع 5 فقط
+    std::thread::scope(|x| {
+        let h: Vec<_> = (0..12)
+            .map(|i| {
+                let (pc, main, ali, tok) = (&pc, &main, &ali, &tok);
+                x.spawn(move || {
+                    let p = obj! {"items"=>vec![obj!{"id"=>pid,"qty"=>1}]};
+                    if i % 2 == 0 { pc.call(ali, "checkout", &p) } else { main.call(tok, "checkout", &p) }.is_ok()
+                })
+            })
+            .collect();
+        assert_eq!(h.into_iter().map(|h| h.join().unwrap()).filter(|x| *x).count(), 5);
+    });
+    assert_eq!(a(&m("pending", Value::Null).unwrap()).len(), 5);
+    // رمز جديد يفصل الأجهزة القديمة
+    m("network_save", obj! {"new_code"=>true}).unwrap();
+    assert!(pc.call(&ali, "pulse", &Value::Null).unwrap_err().contains("رمز الربط"));
+    m("network_save", obj! {"on"=>false}).unwrap();
+    assert!(pc.call(&ali, "pulse", &Value::Null).unwrap_err().contains("لا يوجد اتصال"));
+    pc.call("", "device_disconnect", &Value::Null).unwrap();
+    assert_eq!(g(&pc.call("", "boot", &Value::Null).unwrap(), "ready"), &Value::from(false));
 }

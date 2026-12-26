@@ -1,349 +1,363 @@
-//! الفواتير، القبض، الإلغاء، المرتجعات، الزبائن.
-use crate::db::R;
+//! نقطة البيع، الكاشير، الفواتير، المرتجعات، الجرس.
 use crate::*;
-use serde_json::Value;
-
-/// المبلغ المسترد عن `part` من أصل `subtotal` بعد توزيع الخصم. مجموع المرتجعات الجزئية يساوي المدفوع تماماً.
-pub fn share(total: i64, subtotal: i64, part: i64) -> i64 {
-    if subtotal == 0 {
-        0
-    } else {
-        (total as i128 * part as i128 / subtotal as i128) as i64
-    }
-}
-
-fn method(p: &Value) -> &'static str {
-    if text(p, "method") == "card" {
-        "card"
-    } else {
-        "cash"
-    }
-}
 
 impl App {
-    pub(crate) fn sale_create(&self, u: &User, p: &Value) -> R<Value> {
-        u.need("pos")?;
-        let items = list(p, "items");
-        if items.is_empty() {
-            return Err("السلة فارغة".into());
-        }
-        let customer = num(p, "customer_id")?;
-        if customer > 0 && self.db.int("SELECT COUNT(*) FROM customers WHERE id=? AND active=1", p![customer])? == 0 {
-            return Err("الزبون غير موجود".into());
-        }
-        let inv = self.db.insert(
-            &format!("INSERT INTO invoices(status,seller_id,customer_id,subtotal,total,note,created_at) VALUES('pending',?,?,0,0,?,{NOW})"),
-            p![u.id, opt_id(customer), text(p, "note")],
-        )?;
-        let mut subtotal: i64 = 0;
-        for it in items {
-            let pr = self.product(num(it, "product_id")?)?;
-            let pid = gi(&pr, "id");
-            let name = gs(&pr, "name");
-            let kind = gs(&pr, "kind");
-            let asked = if has(it, "price") { Some(money(it, "price", "السعر")?) } else { None };
-            let note = text(it, "note");
-            let (qty, base, cost, serial_id, serial) = match kind.as_str() {
-                "serial" => {
-                    let s = self
-                        .db
-                        .one("SELECT * FROM serials WHERE id=? AND product_id=? AND status='in_stock'", p![num(it, "serial_id")?, pid])?
-                        .ok_or_else(|| format!("اختر قطعة متوفرة من: {name}"))?;
-                    let base = if s.get("price").map(|v| v.is_null()).unwrap_or(true) { gi(&pr, "price") } else { gi(&s, "price") };
-                    (1, base, gi(&s, "cost"), gi(&s, "id"), gs(&s, "serial"))
-                }
-                "balance" => {
-                    let amount = ranged(it, "amount", 1, MAX_MONEY, "مبلغ الرصيد")?;
-                    if note.is_empty() {
-                        return Err(format!("اكتب ملاحظة لبيع الرصيد: {name}"));
-                    }
-                    let m = gi(&pr, "markup");
-                    let add = if gs(&pr, "markup_type") == "fixed" { m } else { (amount as i128 * m as i128 / 100) as i64 };
-                    (1, amount + add, amount, 0, String::new())
-                }
-                _ => (ranged(it, "qty", 1, MAX_QTY, "الكمية")?, gi(&pr, "price"), gi(&pr, "cost"), 0, String::new()),
-            };
-            let price = asked.unwrap_or(base);
-            if price != base && !u.can("discount") && !(kind == "balance" && price > base) {
-                return Err(format!("ليست لديك صلاحية تغيير سعر: {name}"));
-            }
-            subtotal = price.checked_mul(qty).and_then(|x| x.checked_add(subtotal)).filter(|x| *x <= MAX_MONEY).ok_or("المبلغ كبير جداً")?;
-            let item = self.db.insert(
-                "INSERT INTO invoice_items(invoice_id,product_id,kind,name,serial_id,serial,qty,price,cost,note) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                p![inv, pid, kind.clone(), name.clone(), opt_id(serial_id), serial, qty, price, cost, note.clone()],
-            )?;
-            match kind.as_str() {
-                "serial" => {
-                    self.db.exec("UPDATE serials SET status='sold', item_id=? WHERE id=?", p![item, serial_id])?;
-                    self.sync_serial(pid)?;
-                    self.moved(pid, -1, "sale", inv, u.id, "")?;
-                }
-                "balance" => self
-                    .wallet_add(u.id, pid, -cost, "sale", inv, &note, u.id)
-                    .map_err(|_| format!("رصيدك من {name} لا يكفي"))?,
-                _ => {
-                    if self.db.exec("UPDATE products SET qty=qty-? WHERE id=? AND qty>=?", p![qty, pid, qty])? == 0 {
-                        return Err(format!("الكمية المتوفرة من {name} هي {}", gi(&self.product(pid)?, "qty")));
-                    }
-                    self.moved(pid, -qty, "sale", inv, u.id, "")?;
-                }
-            }
-        }
-        let discount = ranged(p, "discount", 0, subtotal, "الخصم")?;
-        if discount > 0 {
-            u.need("discount")?;
-        }
-        self.db.exec(
-            "UPDATE invoices SET subtotal=?,discount=?,total=? WHERE id=?",
-            p![subtotal, discount, subtotal - discount, inv],
-        )?;
-        if flag(p, "pay") {
-            self.pay(u, inv, p)?;
-        }
-        self.invoice_full(inv, u)
+    /// رقم تسلسلي يومي: INV-261226-0001
+    fn next_number(&self) -> R<String> {
+        let pre = format!("INV-{}-", self.scalar("strftime('%Y%m%d','now','localtime')")?.get(2..).unwrap_or(""));
+        let n = self.db.int("SELECT COALESCE(MAX(CAST(substr(number,12) AS INTEGER)),0) FROM invoices WHERE number LIKE ?", p![format!("{pre}%")])?;
+        Ok(format!("{pre}{:04}", n + 1))
     }
 
-    fn pay(&self, u: &User, id: i64, p: &Value) -> R<()> {
-        u.need("cashier")?;
-        let inv = self
-            .db
-            .one("SELECT * FROM invoices WHERE id=? AND status='pending'", p![id])?
-            .ok_or("الفاتورة مدفوعة أو ملغاة")?;
-        let m = method(p);
-        let total = gi(&inv, "total");
-        let received = if m == "cash" && has(p, "received") { money(p, "received", "المبلغ المستلم")? } else { total };
-        if received < total {
-            return Err("المبلغ المستلم أقل من الإجمالي".into());
+    /// طلب أُعيد إرساله بعد انقطاع الشبكة يعيد نفس الفاتورة بدل تكرارها
+    fn repeated(&self, u: &User, p: &Value) -> R<Option<Value>> {
+        let rid = text(p, "rid");
+        if rid.is_empty() {
+            return Ok(None);
         }
-        let seen = gi(&inv, "seller_id") == u.id;
+        self.db.one("SELECT id,number FROM invoices WHERE rid=? AND user_id=?", p![rid, u.id])
+    }
+    fn rid(p: &Value) -> Value {
+        match text(p, "rid") {
+            s if s.is_empty() => Value::Null,
+            s => Value::from(s),
+        }
+    }
+
+    pub(crate) fn pos(&self, u: &User, p: &Value) -> R<Value> {
+        let lines = flag(p, "lines");
+        u.need(&[if lines { "lines_pos" } else { "sell" }])?;
+        let own = u.dept_sql("p.department_id");
+        let mut products = self.db.rows(
+            &format!(
+                "SELECT p.id,COALESCE(p.barcode,'') barcode,p.name,p.sell,p.cur,p.stock-p.reserved free,p.img,p.department_id dept,d.name department FROM products p
+                 JOIN departments d ON d.id=p.department_id WHERE p.active=1 AND p.is_balance=0 AND d.is_lines=? AND p.stock>p.reserved{own} ORDER BY p.id DESC"
+            ),
+            p![lines],
+        )?;
+        let mut tiers: HashMap<i64, Vec<Value>> = HashMap::new();
+        for r in self.db.rows("SELECT product_id,label,price FROM product_prices ORDER BY id", p![])? {
+            tiers.entry(gi(&r, "product_id")).or_default().push(obj! {"label" => gs(&r, "label"), "price" => gi(&r, "price")});
+        }
+        for r in products.iter_mut() {
+            if let Some(t) = tiers.remove(&gi(r, "id")) {
+                set(r, "prices", t);
+            }
+        }
+        let mut out = obj! {
+            "products" => products,
+            "departments" => self.db.rows(&format!("SELECT id,name FROM departments d WHERE is_lines=?{} ORDER BY name", u.dept_sql("d.id")), p![lines])?,
+            "customers" => self.db.rows("SELECT customer name,phone,MAX(location) location FROM invoices WHERE customer<>'زبون نقدي' GROUP BY lower(customer),phone ORDER BY MAX(id) DESC LIMIT 2000", p![])?,
+        };
+        if lines {
+            set(&mut out, "serials", self.db.rows(
+                &format!("SELECT s.serial,s.product_id FROM serials s JOIN products p ON p.id=s.product_id WHERE s.status='in_stock' AND p.active=1{own} ORDER BY s.id"), p![])?);
+        } else {
+            set(&mut out, "cards", self.db.rows(
+                "SELECT p.id,p.name,p.cur,p.markup_type,p.markup,w.balance FROM wallets w JOIN products p ON p.id=w.product_id WHERE w.user_id=? AND p.active=1 ORDER BY p.name", p![u.id])?);
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn checkout(&self, u: &User, p: &Value) -> R<Value> {
+        u.need(&["sell", "lines_pos"])?;
+        if let Some(r) = self.repeated(u, p)? {
+            return Ok(r);
+        }
+        let items = list(p, "items");
+        if items.is_empty() || items.len() > 300 {
+            return Err("السلة فارغة أو الكمية غير متوفرة.".into());
+        }
+        let method = match text(p, "method").as_str() {
+            "delivery" => "delivery",
+            "credit" => "credit",
+            _ => "cash",
+        };
+        let customer = match text(p, "customer") {
+            s if s.is_empty() => "زبون نقدي".to_string(),
+            s => s.chars().take(80).collect(),
+        };
+        if method == "credit" && customer == "زبون نقدي" {
+            return Err("اكتب اسم الزبون قبل البيع بالدين (آجل).".into());
+        }
+        let (loc, fee) = if method == "delivery" { (text(p, "location"), money(p, "delivery", "أجور التوصيل")?) } else { (String::new(), 0) };
+        let number = self.next_number()?;
+        let inv = self.db.insert(
+            &format!("INSERT INTO invoices(number,rid,customer,phone,location,method,delivery,notes,user_id,seller,at,day) VALUES(?,?,?,?,?,?,?,?,?,?,{NOW},{TODAY})"),
+            p![number.clone(), Self::rid(p), customer, clean(&text(p, "phone")), loc, method, fee, text(p, "notes"), u.id, u.name.clone()],
+        )?;
+        for it in items {
+            let pr = self.product(num(it, "id")?)?;
+            let (id, name) = (gi(&pr, "id"), gs(&pr, "name"));
+            let lines = gi(&pr, "is_lines") == 1;
+            u.need(&[if lines { "lines_pos" } else { "sell" }])?;
+            if gi(&pr, "is_balance") == 1 || !u.sees(gi(&pr, "department_id")) {
+                return Err(format!("({name}) غير متاحة للبيع هنا."));
+            }
+            let qty = if lines { 1 } else { ranged(it, "qty", 1, MAX_QTY, "الكمية")? };
+            // السعر المختار يجب أن يكون أحد أسعار المادة، والتعديل تخفيض فقط
+            let list_p = if has(it, "list") { money(it, "list", "السعر")? } else { gi(&pr, "sell") };
+            if list_p != gi(&pr, "sell") && self.db.int("SELECT COUNT(*) FROM product_prices WHERE product_id=? AND price=?", p![id, list_p])? == 0 {
+                return Err(format!("تغير سعر ({name}). حدّث الصفحة وأضفها من جديد."));
+            }
+            let price = if has(it, "price") { money(it, "price", "السعر")? } else { list_p };
+            if price > list_p {
+                return Err("لا يمكن رفع السعر. يمكنك التخفيض فقط.".into());
+            }
+            if self.db.exec("UPDATE products SET reserved=reserved+? WHERE id=? AND stock-reserved>=?", p![qty, id, qty])? == 0 {
+                return Err(format!("الكمية المتاحة من ({name}) هي {} فقط.", gi(&pr, "stock") - gi(&pr, "reserved")));
+            }
+            let serial = if lines { clean(&text(it, "serial")) } else { String::new() };
+            let sale = self.db.insert(
+                "INSERT INTO sales(invoice_id,product_id,name,qty,price,list,cost,cur,serial) VALUES(?,?,?,?,?,?,?,?,?)",
+                p![inv, id, name.clone(), qty, price, list_p, gi(&pr, "buy"), gs(&pr, "cur"), serial.clone()],
+            )?;
+            if lines && self.db.exec("UPDATE serials SET status='reserved',sale_id=? WHERE serial=? AND product_id=? AND status='in_stock'", p![sale, serial.clone(), id])? == 0 {
+                return Err(format!("السيريال {serial} غير متوفر. اختر غيره."));
+            }
+        }
+        self.recalc(inv)?;
+        Ok(obj! {"id" => inv, "number" => number})
+    }
+
+    pub(crate) fn sell_balance(&self, u: &User, p: &Value) -> R<Value> {
+        u.need(&["sell"])?;
+        if let Some(r) = self.repeated(u, p)? {
+            return Ok(r);
+        }
+        let note = need_text(p, "note", "ملاحظة لعملية بيع الرصيد")?;
+        let c = self.product(num(p, "id")?)?;
+        if gi(&c, "is_balance") != 1 {
+            return Err("بطاقة الرصيد غير موجودة.".into());
+        }
+        let face = ranged(p, "amount", 1, MAX_MONEY, "المبلغ")?;
+        let m = gi(&c, "markup") as i128;
+        let profit = if gs(&c, "markup_type") == "fixed" { m } else { (face as i128 * m + 5000) / 10_000 } as i64;
+        let customer = match text(p, "customer") {
+            s if s.is_empty() => "زبون نقدي".to_string(),
+            s => s,
+        };
+        let number = self.next_number()?;
+        let inv = self.db.insert(
+            &format!("INSERT INTO invoices(number,rid,customer,phone,notes,user_id,seller,at,day) VALUES(?,?,?,?,?,?,?,{NOW},{TODAY})"),
+            p![number.clone(), Self::rid(p), customer, clean(&text(p, "phone")), format!("💳 بيع رصيد — {note}"), u.id, u.name.clone()],
+        )?;
+        let price = face + profit;
         self.db.exec(
-            &format!("UPDATE invoices SET status='paid',cashier_id=?,method=?,received=?,seller_seen=?,paid_at={NOW} WHERE id=?"),
-            p![u.id, m, received, seen, id],
+            "INSERT INTO sales(invoice_id,product_id,name,qty,price,list,cost,cur,face) VALUES(?,?,?,1,?,?,?,?,?)",
+            p![inv, gi(&c, "id"), gs(&c, "name"), price, price, face, gs(&c, "cur"), face],
+        )?;
+        self.balance_move(gi(&c, "id"), u.id, 0, -face, "sale", Value::from(inv), &note, &u.name)
+            .map_err(|_| "المبلغ أكبر من رصيدك الحالي في هذه البطاقة.".to_string())?;
+        self.recalc(inv)?;
+        Ok(obj! {"id" => inv, "number" => number, "price" => price, "cur" => gs(&c, "cur")})
+    }
+
+    fn recalc(&self, inv: i64) -> R<()> {
+        self.db.exec(
+            "UPDATE invoices SET main=delivery+(SELECT COALESCE(SUM(qty*price),0) FROM sales WHERE invoice_id=invoices.id AND cur='main'),
+               usd=(SELECT COALESCE(SUM(qty*price),0) FROM sales WHERE invoice_id=invoices.id AND cur='usd') WHERE id=?",
+            p![inv],
         )?;
         Ok(())
     }
 
-    pub(crate) fn sale_pay(&self, u: &User, p: &Value) -> R<Value> {
-        let id = num(p, "id")?;
-        self.pay(u, id, p)?;
-        self.invoice_full(id, u)
-    }
-
-    pub(crate) fn sale_cancel(&self, u: &User, p: &Value) -> R<Value> {
-        let id = num(p, "id")?;
-        let inv = self
-            .db
-            .one("SELECT * FROM invoices WHERE id=? AND status='pending'", p![id])?
-            .ok_or("لا يمكن إلغاء فاتورة مدفوعة. استخدم المرتجعات.")?;
-        if gi(&inv, "seller_id") != u.id {
-            u.need("cashier")?;
-        }
-        for it in self.db.rows("SELECT * FROM invoice_items WHERE invoice_id=?", p![id])? {
-            self.put_back(u, &it, gi(&it, "qty"), "cancel", id, gi(&inv, "seller_id"))?;
-        }
-        self.db.exec("UPDATE invoices SET status='cancelled' WHERE id=?", p![id])?;
-        Ok(Value::Null)
-    }
-
-    /// يعيد بضاعة سطر من فاتورة إلى مكانها (المخزن أو محفظة البائع)
-    fn put_back(&self, u: &User, it: &Value, qty: i64, kind: &str, rf: i64, seller: i64) -> R<()> {
-        let pid = gi(it, "product_id");
-        match gs(it, "kind").as_str() {
-            "serial" => {
-                let n = self.db.exec(
-                    "UPDATE serials SET status='in_stock', item_id=NULL WHERE id=? AND item_id=? AND status='sold'",
-                    p![gi(it, "serial_id"), gi(it, "id")],
-                )?;
-                if n == 0 {
-                    return Err(format!("القطعة {} عادت للمخزن بطريقة أخرى. اختر عدم الإرجاع للمخزن.", gs(it, "serial")));
-                }
-                self.sync_serial(pid)?;
-                self.moved(pid, 1, kind, rf, u.id, "")
-            }
-            "balance" => self.wallet_add(seller, pid, gi(it, "cost"), kind, rf, "", u.id),
-            _ => {
-                self.db.exec("UPDATE products SET qty=qty+? WHERE id=?", p![qty, pid])?;
-                self.moved(pid, qty, kind, rf, u.id, "")
-            }
-        }
-    }
-
-    // ---- عرض الفواتير ----
-    fn invoice_full(&self, id: i64, u: &User) -> R<Value> {
-        let mut inv = self
-            .db
-            .one(
-                "SELECT i.*,s.name seller,k.name cashier,c.name customer,c.phone customer_phone,
-                   (SELECT COALESCE(SUM(total),0) FROM returns r WHERE r.invoice_id=i.id) returned_total
-                 FROM invoices i JOIN users s ON s.id=i.seller_id LEFT JOIN users k ON k.id=i.cashier_id
-                 LEFT JOIN customers c ON c.id=i.customer_id WHERE i.id=?",
-                p![id],
-            )?
-            .ok_or("الفاتورة غير موجودة")?;
-        let mut items = self.db.rows("SELECT id,product_id,kind,name,serial,qty,price,cost,note,returned FROM invoice_items WHERE invoice_id=?", p![id])?;
-        for r in items.iter_mut() {
-            // مبلغ الرصيد المحول ليس سراً، أما كلفة البضاعة فلأصحاب الصلاحية
-            let kind = gs(r, "kind");
-            let cost = gi(r, "cost");
-            if let Some(m) = r.as_object_mut() {
-                if kind == "balance" {
-                    m.insert("amount".into(), Value::from(cost));
-                }
-                if !u.can("cost") {
-                    m.remove("cost");
-                }
-            }
-        }
-        if let Some(m) = inv.as_object_mut() {
-            m.insert("items".into(), Value::from(items));
-        }
-        Ok(inv)
-    }
-
-    fn sees_all(u: &User) -> bool {
-        u.can("cashier") || u.can("returns") || u.can("reports")
+    fn items(&self, inv: i64) -> R<Vec<Value>> {
+        self.db.rows("SELECT id,product_id,name,qty,returned,price,list,cur,face,serial FROM sales WHERE invoice_id=? ORDER BY id", p![inv])
     }
 
     pub(crate) fn invoice(&self, u: &User, p: &Value) -> R<Value> {
-        let inv = self.invoice_full(num(p, "id")?, u)?;
-        if !Self::sees_all(u) && gi(&inv, "seller_id") != u.id {
-            return Err("الفاتورة غير موجودة".into());
+        let mut v = self.db.one("SELECT * FROM invoices WHERE id=?", p![num(p, "id")?])?.ok_or("الفاتورة غير موجودة")?;
+        if gi(&v, "user_id") != u.id {
+            u.need(&["cashier", "cashier_log", "customers", "return", "debts", "lines_stock"])?;
         }
-        Ok(inv)
+        let id = gi(&v, "id");
+        set(&mut v, "items", self.items(id)?);
+        set(&mut v, "refunds", self.db.rows("SELECT cur,SUM(amount) amount FROM returns WHERE invoice_id=? GROUP BY cur", p![id])?);
+        Ok(v)
     }
 
-    pub(crate) fn invoices(&self, u: &User, p: &Value) -> R<Value> {
-        let own = if Self::sees_all(u) { 0 } else { u.id };
-        let st = text(p, "status");
-        let q = text(p, "q").replace(['%', '_'], "");
-        let like = format!("%{q}%");
-        let cust = num(p, "customer_id")?;
-        let (from, to) = (text(p, "from"), text(p, "to"));
-        Ok(Value::from(self.db.rows(
-            "SELECT i.id,i.status,i.total,i.discount,i.method,i.created_at,i.paid_at,s.name seller,c.name customer,
-               (SELECT COUNT(*) FROM invoice_items x WHERE x.invoice_id=i.id) lines,
-               (SELECT COALESCE(SUM(total),0) FROM returns r WHERE r.invoice_id=i.id) returned_total
-             FROM invoices i JOIN users s ON s.id=i.seller_id LEFT JOIN customers c ON c.id=i.customer_id
-             WHERE (?=0 OR i.seller_id=?) AND (?='' OR i.status=?) AND (?=0 OR i.customer_id=?)
-               AND (?='' OR date(i.created_at)>=?) AND (?='' OR date(i.created_at)<=?)
-               AND (?='' OR CAST(i.id AS TEXT)=? OR c.name LIKE ? OR c.phone LIKE ?
-                    OR EXISTS(SELECT 1 FROM invoice_items x WHERE x.invoice_id=i.id AND (x.serial LIKE ? OR x.name LIKE ?)))
-             ORDER BY i.id DESC LIMIT 300",
-            p![own, own, st.clone(), st, cust, cust, from.clone(), from, to.clone(), to, q.clone(), q, like.clone(), like.clone(), like.clone(), like],
-        )?))
+    // ---- الكاشير ----
+    pub(crate) fn pending(&self, u: &User) -> R<Value> {
+        u.need(&["cashier"])?;
+        let mut rows = self.db.rows("SELECT * FROM invoices WHERE status='pending' ORDER BY id", p![])?;
+        for r in rows.iter_mut() {
+            let i = self.items(gi(r, "id"))?;
+            set(r, "items", i);
+        }
+        Ok(Value::from(rows))
     }
 
-    // ---- المرتجعات ----
-    pub(crate) fn return_save(&self, u: &User, p: &Value) -> R<Value> {
-        u.need("returns")?;
-        let id = num(p, "invoice_id")?;
-        let restock = flag(p, "restock");
-        let inv = self
-            .db
-            .one("SELECT * FROM invoices WHERE id=? AND status='paid'", p![id])?
-            .ok_or("الإرجاع للفواتير المدفوعة فقط")?;
-        let (total, subtotal) = (gi(&inv, "total"), gi(&inv, "subtotal"));
-        let ret = self.db.insert(
-            &format!("INSERT INTO returns(invoice_id,user_id,total,method,restock,note,at) VALUES(?,?,0,?,?,?,{NOW})"),
-            p![id, u.id, gs(&inv, "method"), restock, text(p, "note")],
-        )?;
-        let mut sum = 0;
-        for r in list(p, "items") {
-            let qty = ranged(r, "qty", 0, MAX_QTY, "الكمية")?;
-            if qty == 0 {
-                continue;
+    fn pending_one(&self, id: i64) -> R<Value> {
+        self.db.one("SELECT * FROM invoices WHERE id=? AND status='pending'", p![id])?.ok_or_else(|| "هذه الفاتورة تمت محاسبتها أو إلغاؤها مسبقاً.".to_string())
+    }
+
+    pub(crate) fn confirm(&self, u: &User, p: &Value) -> R<Value> {
+        u.need(&["cashier"])?;
+        let id = num(p, "id")?;
+        let inv = self.pending_one(id)?;
+        // يمنع محاسبة مبلغ مختلف عما ظهر على شاشة الكاشير (إن عُدلت الفاتورة من جهاز آخر)
+        if has(p, "main") && (num(p, "main")? != gi(&inv, "main") || num(p, "usd")? != gi(&inv, "usd")) {
+            return Err("تغيرت الفاتورة من جهاز آخر. راجع المبلغ الجديد ثم أكّد.".into());
+        }
+        let items = self.items(id)?;
+        for it in items.iter().filter(|i| gi(i, "face") == 0) {
+            self.db.exec("UPDATE products SET stock=stock-?, reserved=reserved-? WHERE id=?", p![gi(it, "qty"), gi(it, "qty"), gi(it, "product_id")])?;
+            if !gs(it, "serial").is_empty() {
+                self.db.exec("UPDATE serials SET status='sold' WHERE sale_id=? AND status='reserved'", p![gi(it, "id")])?;
             }
-            let it = self
-                .db
-                .one("SELECT * FROM invoice_items WHERE id=? AND invoice_id=?", p![num(r, "item_id")?, id])?
-                .ok_or("المادة ليست في هذه الفاتورة")?;
-            if gi(&it, "returned") + qty > gi(&it, "qty") {
-                return Err(format!("الكمية المرتجعة أكبر من المباعة: {}", gs(&it, "name")));
+        }
+        let debt = gs(&inv, "method") == "credit";
+        if debt {
+            let mut rows: Vec<(String, i64, i64, String)> =
+                items.iter().map(|i| (gs(i, "name"), gi(i, "qty"), gi(i, "price"), gs(i, "cur"))).collect();
+            if gi(&inv, "delivery") > 0 {
+                rows.push(("أجور التوصيل".into(), 1, gi(&inv, "delivery"), "main".into()));
             }
-            let before = self.db.int("SELECT COALESCE(SUM(returned*price),0) FROM invoice_items WHERE invoice_id=?", p![id])?;
-            let amount = share(total, subtotal, before + qty * gi(&it, "price")) - share(total, subtotal, before);
-            self.db.exec("UPDATE invoice_items SET returned=returned+? WHERE id=?", p![qty, gi(&it, "id")])?;
-            if restock {
-                self.put_back(u, &it, qty, "return", ret, gi(&inv, "seller_id"))?;
-            } else if gs(&it, "kind") == "serial" {
+            for (name, qty, price, c) in rows {
                 self.db.exec(
-                    "UPDATE serials SET status='damaged' WHERE id=? AND item_id=? AND status='sold'",
-                    p![gi(&it, "serial_id"), gi(&it, "id")],
+                    &format!("INSERT INTO debts(person,phone,invoice_id,number,name,qty,price,total,cur,at,user) VALUES(?,?,?,?,?,?,?,?,?,{NOW},?)"),
+                    p![gs(&inv, "customer"), gs(&inv, "phone"), id, gs(&inv, "number"), name, qty, price, qty * price, c, u.name.clone()],
                 )?;
             }
-            let cost_back = if restock { qty * gi(&it, "cost") } else { 0 };
-            self.db.exec(
-                "INSERT INTO return_items(return_id,item_id,qty,amount,cost_back) VALUES(?,?,?,?,?)",
-                p![ret, gi(&it, "id"), qty, amount, cost_back],
-            )?;
-            sum += amount;
         }
-        if self.db.int("SELECT COUNT(*) FROM return_items WHERE return_id=?", p![ret])? == 0 {
-            return Err("حدد المواد المرتجعة".into());
-        }
-        self.db.exec("UPDATE returns SET total=? WHERE id=?", p![sum, ret])?;
-        Ok(obj! {"id" => ret, "total" => sum})
-    }
-
-    pub(crate) fn returns(&self, u: &User, _p: &Value) -> R<Value> {
-        u.need("returns")?;
-        Ok(Value::from(self.db.rows(
-            "SELECT r.id,r.invoice_id,r.total,r.restock,r.note,r.at,u.name user,c.name customer,
-               (SELECT group_concat(i.name||' × '||x.qty,'، ') FROM return_items x JOIN invoice_items i ON i.id=x.item_id WHERE x.return_id=r.id) items
-             FROM returns r JOIN users u ON u.id=r.user_id JOIN invoices v ON v.id=r.invoice_id LEFT JOIN customers c ON c.id=v.customer_id
-             ORDER BY r.id DESC LIMIT 200",
-            p![],
-        )?))
-    }
-
-    // ---- جرس البائع ----
-    pub(crate) fn notices(&self, u: &User) -> R<Value> {
-        let rows = self.db.rows(
-            "SELECT i.id,i.total,i.paid_at,k.name cashier FROM invoices i LEFT JOIN users k ON k.id=i.cashier_id
-             WHERE i.seller_id=? AND i.status='paid' AND i.seller_seen=0 ORDER BY i.paid_at DESC LIMIT 50",
-            p![u.id],
+        let received = if debt { Value::Null } else { opt_money(p, "received", "المبلغ المستلم")? };
+        self.db.exec(
+            &format!("UPDATE invoices SET status=?,cashier_id=?,cashier=?,paid_at={NOW},received=?,seen=? WHERE id=?"),
+            p![if debt { "debt" } else { "paid" }, u.id, u.name.clone(), received, gi(&inv, "user_id") == u.id, id],
         )?;
-        let pending = if u.can("cashier") { self.db.int("SELECT COUNT(*) FROM invoices WHERE status='pending'", p![])? } else { 0 };
-        Ok(obj! {"paid" => rows, "pending" => pending})
+        self.invoice(u, p)
     }
-    pub(crate) fn notices_seen(&self, u: &User) -> R<Value> {
-        self.db.exec("UPDATE invoices SET seller_seen=1 WHERE seller_id=? AND status='paid'", p![u.id])?;
+
+    pub(crate) fn cancel(&self, u: &User, p: &Value) -> R<Value> {
+        u.need(&["cashier"])?;
+        let id = num(p, "id")?;
+        let inv = self.pending_one(id)?;
+        for it in self.items(id)? {
+            if gi(&it, "face") > 0 {
+                let note = format!("إلغاء الفاتورة {}", gs(&inv, "number"));
+                self.balance_move(gi(&it, "product_id"), gi(&inv, "user_id"), 0, gi(&it, "face"), "sale_cancel", Value::from(id), &note, &u.name)?;
+            } else {
+                self.release(&it, gi(&it, "qty"))?;
+            }
+        }
+        self.db.exec("UPDATE invoices SET status='cancelled',cashier_id=?,cashier=?,paid_at=datetime('now','localtime'),seen=? WHERE id=?", p![u.id, u.name.clone(), gi(&inv, "user_id") == u.id, id])?;
         Ok(Value::Null)
     }
 
-    // ---- الزبائن ----
-    pub(crate) fn customers(&self, u: &User, p: &Value) -> R<Value> {
-        if !u.can("customers") {
-            u.need("pos")?;
+    fn release(&self, it: &Value, qty: i64) -> R<()> {
+        self.db.exec("UPDATE products SET reserved=reserved-? WHERE id=?", p![qty, gi(it, "product_id")])?;
+        self.db.exec("UPDATE serials SET status='in_stock',sale_id=NULL WHERE sale_id=? AND status='reserved'", p![gi(it, "id")])?;
+        Ok(())
+    }
+
+    pub(crate) fn item_remove(&self, u: &User, p: &Value) -> R<Value> {
+        u.need(&["cashier"])?;
+        let it = self.db.one("SELECT * FROM sales WHERE id=?", p![num(p, "id")?])?.ok_or("المادة غير موجودة")?;
+        let inv = gi(&it, "invoice_id");
+        self.pending_one(inv)?;
+        if gi(&it, "face") > 0 {
+            return Err("بنود بيع الرصيد لا تُحذف من هنا. ألغِ الطلب بالكامل بدلاً من ذلك.".into());
         }
-        let q = text(p, "q").replace(['%', '_'], "");
-        let like = format!("%{q}%");
+        let qty = ranged(p, "qty", 1, gi(&it, "qty"), "الكمية المحذوفة")?;
+        let all = qty == gi(&it, "qty");
+        if all && self.db.int("SELECT COUNT(*) FROM sales WHERE invoice_id=?", p![inv])? <= 1 {
+            return Err("هذه آخر مادة في الفاتورة. استخدم «إلغاء الطلب» بدلاً من حذفها.".into());
+        }
+        self.release(&it, qty)?;
+        if all {
+            self.db.exec("DELETE FROM sales WHERE id=?", p![gi(&it, "id")])?;
+        } else {
+            self.db.exec("UPDATE sales SET qty=qty-? WHERE id=?", p![qty, gi(&it, "id")])?;
+        }
+        self.recalc(inv)?;
+        self.db.exec(
+            &format!("UPDATE invoices SET edit_log=edit_log||{NOW}||? WHERE id=?"),
+            p![format!(" — حذف {qty} × {} (بواسطة {})\n", gs(&it, "name"), u.name), inv],
+        )?;
+        Ok(Value::Null)
+    }
+
+    pub(crate) fn cashier_note(&self, u: &User, p: &Value) -> R<Value> {
+        u.need(&["cashier"])?;
+        let id = num(p, "id")?;
+        self.pending_one(id)?;
+        self.db.exec("UPDATE invoices SET cashier_note=? WHERE id=?", p![text(p, "note"), id])?;
+        Ok(Value::Null)
+    }
+
+    // ---- المرتجعات ----
+    pub(crate) fn returnable(&self, u: &User, p: &Value) -> R<Value> {
+        u.need(&["return"])?;
+        let (q, lk) = like(p, "q");
         Ok(Value::from(self.db.rows(
-            "SELECT c.id,c.name,c.phone,c.note,
-               (SELECT COUNT(*) FROM invoices i WHERE i.customer_id=c.id AND i.status='paid') invoices,
-               (SELECT COALESCE(SUM(total),0) FROM invoices i WHERE i.customer_id=c.id AND i.status='paid') sales,
-               (SELECT COALESCE(SUM(r.total),0) FROM returns r JOIN invoices i ON i.id=r.invoice_id WHERE i.customer_id=c.id) returns
-             FROM customers c WHERE c.active=1 AND (?='' OR c.name LIKE ? OR c.phone LIKE ?) ORDER BY c.name LIMIT 500",
-            p![q, like.clone(), like],
+            "SELECT s.id,s.name,s.serial,s.qty,s.returned,s.price,s.cur,i.number,i.customer,i.at,i.id invoice_id FROM sales s JOIN invoices i ON i.id=s.invoice_id
+             WHERE i.status='paid' AND s.face=0 AND s.qty>s.returned AND (?='' OR i.number LIKE ? OR i.customer LIKE ? OR i.phone LIKE ? OR s.name LIKE ? OR s.serial LIKE ?)
+             ORDER BY s.id DESC LIMIT 100",
+            p![q, lk.clone(), lk.clone(), lk.clone(), lk.clone(), lk],
         )?))
     }
 
-    pub(crate) fn customer_save(&self, u: &User, p: &Value) -> R<Value> {
-        let id = num(p, "id")?;
-        if id > 0 || !u.can("pos") {
-            u.need("customers")?;
+    pub(crate) fn return_save(&self, u: &User, p: &Value) -> R<Value> {
+        u.need(&["return"])?;
+        let s = self
+            .db
+            .one("SELECT s.*,i.status FROM sales s JOIN invoices i ON i.id=s.invoice_id WHERE s.id=? AND i.status='paid'", p![num(p, "sale_id")?])?
+            .ok_or("الإرجاع للفواتير المدفوعة فقط.")?;
+        if gi(&s, "face") > 0 {
+            return Err("مبيعات بطاقات الرصيد لا تُرجَع من هذه الصفحة. راجع مدير الأرصدة.".into());
         }
-        if flag(p, "remove") {
-            self.db.exec("UPDATE customers SET active=0 WHERE id=?", p![id])?;
-            return Ok(Value::Null);
+        let qty = num(p, "qty")?;
+        if qty < 1 || qty > gi(&s, "qty") - gi(&s, "returned") {
+            return Err("الكمية المطلوب إرجاعها غير صالحة أو تم إرجاعها مسبقاً.".into());
         }
-        let name = need_text(p, "name", "اسم الزبون")?;
-        let (phone, note) = (text(p, "phone"), text(p, "note"));
-        if id > 0 {
-            self.db.exec("UPDATE customers SET name=?,phone=?,note=? WHERE id=?", p![name, phone, note, id])?;
-            Ok(Value::from(id))
-        } else {
-            Ok(Value::from(self.db.insert("INSERT INTO customers(name,phone,note) VALUES(?,?,?)", p![name, phone, note])?))
-        }
+        let id = gi(&s, "id");
+        self.db.exec("UPDATE sales SET returned=returned+? WHERE id=?", p![qty, id])?;
+        self.db.exec("UPDATE products SET stock=stock+? WHERE id=?", p![qty, gi(&s, "product_id")])?;
+        self.db.exec("UPDATE serials SET status='in_stock',sale_id=NULL WHERE sale_id=? AND status='sold'", p![id])?;
+        // مادة حُذفت من النظام بعد بيعها تعود للظهور عند إرجاعها
+        self.db.exec("UPDATE products SET active=1 WHERE id=?", p![gi(&s, "product_id")])?;
+        let amount = qty * gi(&s, "price");
+        self.db.exec(
+            &format!("INSERT INTO returns(sale_id,invoice_id,name,qty,amount,cur,reason,user_id,user,at) VALUES(?,?,?,?,?,?,?,?,?,{NOW})"),
+            p![id, gi(&s, "invoice_id"), gs(&s, "name"), qty, amount, gs(&s, "cur"), text(p, "reason"), u.id, u.name.clone()],
+        )?;
+        Ok(obj! {"amount" => amount, "cur" => gs(&s, "cur")})
+    }
+
+    pub(crate) fn returns(&self, u: &User, p: &Value) -> R<Value> {
+        u.need(&["return"])?;
+        let (q, lk) = like(p, "q");
+        Ok(Value::from(self.db.rows(
+            "SELECT r.*,i.number,i.customer FROM returns r JOIN invoices i ON i.id=r.invoice_id
+             WHERE ?='' OR i.number LIKE ? OR i.customer LIKE ? OR r.name LIKE ? OR r.reason LIKE ? ORDER BY r.id DESC LIMIT 100",
+            p![q, lk.clone(), lk.clone(), lk.clone(), lk],
+        )?))
+    }
+
+    // ---- الجرس والتحديث الحي ----
+    pub(crate) fn pulse(&self, u: &User) -> R<Value> {
+        let inc = self.db.one(
+            &format!("SELECT COUNT(*) count,COALESCE(SUM(main),0) main,COALESCE(SUM(usd),0) usd FROM invoices WHERE user_id=? AND status='paid' AND day={TODAY}"),
+            p![u.id],
+        )?;
+        let pending = if u.can("cashier") { self.db.int("SELECT COUNT(*) FROM invoices WHERE status='pending'", p![])? } else { 0 };
+        Ok(obj! {
+            "rev" => format!("{}{}", self.boot_id, self.db.int("SELECT total_changes()", p![])?),
+            "unread" => self.db.int("SELECT COUNT(*) FROM invoices WHERE user_id=? AND seen=0", p![u.id])?,
+            "mine" => self.db.int("SELECT COUNT(*) FROM invoices WHERE user_id=? AND status='pending'", p![u.id])?,
+            "pending" => pending,
+            "income" => inc.unwrap_or(Value::Null),
+        })
+    }
+    pub(crate) fn bell(&self, u: &User) -> R<Value> {
+        Ok(Value::from(self.db.rows(
+            &format!("SELECT id,number,customer,main,usd,cashier,paid_at,status,1-seen unread FROM invoices WHERE user_id=? AND status<>'pending' AND (seen=0 OR day={TODAY}) ORDER BY paid_at DESC LIMIT 20"),
+            p![u.id],
+        )?))
+    }
+    pub(crate) fn bell_read(&self, u: &User) -> R<Value> {
+        self.db.exec("UPDATE invoices SET seen=1 WHERE user_id=? AND seen=0", p![u.id])?;
+        Ok(Value::Null)
     }
 }

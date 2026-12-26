@@ -2,17 +2,15 @@
 
 mod win;
 
+use pos_core::net::{Device, PORT};
 use serde_json::Value;
-use std::sync::Mutex;
-use tauri::{Manager, State, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 
-struct Core(Mutex<pos_core::App>);
-
-/// كل عمليات البيع والمخزن تمر من هنا إلى النواة، وهي التي تفحص الصلاحيات.
-#[tauri::command]
-fn api(core: State<'_, Core>, action: String, payload: Value) -> Result<Value, String> {
-    let mut app = core.0.lock().unwrap_or_else(|e| e.into_inner());
-    app.call(&action, &payload)
+/// كل العمليات تمر من هنا إلى النواة، وهي التي تفحص الصلاحيات.
+/// إن كان هذا الجهاز متصلاً بحاسبة رئيسية فالنواة ترسل الطلب إليها عبر الشبكة.
+#[tauri::command(async)]
+fn api(app: AppHandle, token: String, action: String, payload: Value) -> Result<Value, String> {
+    app.state::<Device>().call(&token, &action, &payload)
 }
 
 #[tauri::command]
@@ -26,12 +24,11 @@ fn print_raw(printer: String, data: Vec<u8>) -> Result<(), String> {
     win::print_raw(&printer, &data)
 }
 
-fn open_core(app: &tauri::App) -> Result<pos_core::App, String> {
+fn open_device(app: &tauri::App) -> Result<Device, String> {
     let dir = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     // النسخ الاحتياطية في "المستندات" كي تبقى حتى لو أُزيل البرنامج
     let docs = app.path().document_dir().unwrap_or_else(|_| dir.clone());
-    pos_core::App::open(&dir.join("mizan.db"), &docs.join("Mizan Backups"))
+    Device::open(&dir, &docs.join("Mizan Backups"), PORT)
 }
 
 fn main() {
@@ -43,9 +40,9 @@ fn main() {
             }
         }))
         .setup(|app| {
-            match open_core(app) {
-                Ok(core) => {
-                    app.manage(Core(Mutex::new(core)));
+            match open_device(app) {
+                Ok(device) => {
+                    app.manage(device);
                 }
                 Err(e) => {
                     win::fatal(&format!("تعذر فتح بيانات البرنامج:\n{e}"));

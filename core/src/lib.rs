@@ -2,30 +2,41 @@
 #[macro_use]
 pub mod db;
 mod admin;
-mod reports;
+mod cash;
+pub mod net;
 mod sales;
 mod stock;
 
 use db::{Db, R};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-pub const PERMS: &[(&str, &str)] = &[
-    ("pos", "نقطة البيع"),
-    ("cashier", "الكاشير واستلام المبالغ"),
-    ("discount", "الخصم وتغيير السعر"),
-    ("returns", "المرتجعات"),
-    ("customers", "الزبائن"),
-    ("products", "المخزن وإضافة المواد"),
-    ("cost", "رؤية سعر الكلفة والأرباح"),
-    ("purchase", "الشراء"),
-    ("stocktake", "الجرد"),
-    ("wallets", "توزيع أرصدة الموظفين"),
-    ("reports", "التقارير"),
-    ("users", "الموظفون والأقسام"),
-    ("settings", "الإعدادات والنسخ الاحتياطي"),
+/// المفتاح، الاسم، الوصف، المجموعة
+pub const PERMS: &[(&str, &str, &str, &str)] = &[
+    ("sell", "نقطة البيع", "إنشاء طلبات البيع وإرسالها للكاشير", "المبيعات"),
+    ("lines_pos", "نقطة بيع الخطوط", "بيع الخطوط واختيار السيريال وإرسال الطلب للكاشير", "المبيعات"),
+    ("cashier", "الكاشير", "تأكيد الدفع وإلغاء الطلبات", "المبيعات"),
+    ("cashier_log", "سجل الكاشير", "عرض الورديات المغلقة وتقارير التصفير", "المبيعات"),
+    ("return", "المرتجعات", "تنفيذ عمليات الإرجاع", "المبيعات"),
+    ("customers", "الزبائن", "عرض الزبائن وفواتيرهم", "المبيعات"),
+    ("debts", "المديونون", "عرض الديون وتسجيل تسديدها", "المبيعات"),
+    ("balances", "الأرصدة", "إدارة بطاقات الرصيد وتوزيعها على موظفي القسم", "المبيعات"),
+    ("purchase", "الشراء", "تسجيل مشتريات جديدة ومستعملة وإضافتها للمخزن", "المشتريات"),
+    ("purchases_log", "سجل المشتريات", "عرض فواتير الشراء وطباعة وصولاتها", "المشتريات"),
+    ("inventory", "المخزن", "عرض المخزن وقيمته", "المخزن"),
+    ("lines_stock", "مخزن الخطوط", "إضافة الخطوط بالسكنر وعرض السيريالات", "المخزن"),
+    ("damaged", "التوالف", "تحويل المواد إلى التوالف وإرجاعها", "المخزن"),
+    ("stocktake", "الجرد", "إجراء الجرد بالباركود", "المخزن"),
+    ("admin", "إدارة المواد", "إضافة وتعديل وحذف المواد وطباعة الباركود", "الإدارة"),
+    ("departments", "الأقسام", "إضافة الأقسام وتعديلها وحذفها", "الإدارة"),
+    ("invoice_settings", "تخصيص الفاتورة", "تعديل شكل الفاتورة وبيانات المتجر", "الإدارة"),
+    ("sales_log", "سجل بيع", "عرض مبيعات كل قسم اليومية", "الإدارة"),
 ];
+
+/// عمليات لا تُنفذ إلا من الحاسبة الرئيسية نفسها
+const LOCAL_ONLY: &[&str] = &["setup", "recover", "backup_now", "backup_list", "backup_restore", "reset", "network", "network_save"];
 
 #[derive(Clone, Default)]
 pub struct User {
@@ -33,18 +44,38 @@ pub struct User {
     pub name: String,
     pub admin: bool,
     pub perms: Vec<String>,
-    pub department_id: i64,
+    /// فارغة = كل الأقسام
+    pub depts: Vec<i64>,
 }
 
 impl User {
     pub fn can(&self, perm: &str) -> bool {
         self.admin || self.perms.iter().any(|x| x == perm)
     }
-    pub fn need(&self, perm: &str) -> R<()> {
-        if self.can(perm) {
+    pub fn need(&self, perms: &[&str]) -> R<()> {
+        if perms.iter().any(|p| self.can(p)) {
             Ok(())
         } else {
             Err("ليست لديك صلاحية لهذه العملية".into())
+        }
+    }
+    pub fn need_admin(&self) -> R<()> {
+        if self.admin {
+            Ok(())
+        } else {
+            Err("هذه الصفحة للمدير فقط".into())
+        }
+    }
+    pub fn sees(&self, dept: i64) -> bool {
+        self.depts.is_empty() || self.depts.contains(&dept)
+    }
+    /// شرط SQL على أقسام الموظف؛ الأرقام صحيحة من قاعدة البيانات فلا خطر حقن
+    pub fn dept_sql(&self, col: &str) -> String {
+        if self.depts.is_empty() {
+            String::new()
+        } else {
+            let ids: Vec<String> = self.depts.iter().map(|d| d.to_string()).collect();
+            format!(" AND {col} IN ({})", ids.join(","))
         }
     }
 }
@@ -53,29 +84,41 @@ pub struct App {
     pub db: Db,
     path: PathBuf,
     backups: PathBuf,
-    user_id: Option<i64>,
-    fails: u32,
-    locked_until: Option<Instant>,
+    sessions: HashMap<String, i64>,
+    fails: HashMap<String, (u32, Option<Instant>)>,
+    boot_id: String,
 }
 
 // ---- قراءة المدخلات ----
-pub(crate) const MAX_MONEY: i64 = 1_000_000_000_000_000;
+pub(crate) const MAX_MONEY: i64 = 1_000_000_000_000;
 pub(crate) const MAX_QTY: i64 = 1_000_000;
+pub(crate) const NOW: &str = "datetime('now','localtime')";
+pub(crate) const TODAY: &str = "date('now','localtime')";
 
+/// الأرقام العربية إلى لاتينية وحذف محارف التحكم التي ترسلها بعض أجهزة السكنر
+pub(crate) fn clean(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_control())
+        .map(|c| match c {
+            '\u{0660}'..='\u{0669}' => char::from(b'0' + (c as u32 - 0x0660) as u8),
+            '\u{06F0}'..='\u{06F9}' => char::from(b'0' + (c as u32 - 0x06F0) as u8),
+            _ => c,
+        })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
 pub(crate) fn text(p: &Value, k: &str) -> String {
-    p.get(k).and_then(|v| v.as_str()).unwrap_or("").trim().to_string()
+    let s = p.get(k).and_then(|v| v.as_str()).unwrap_or("").trim();
+    s.chars().take(500).collect()
 }
 pub(crate) fn need_text(p: &Value, k: &str, label: &str) -> R<String> {
-    let s = text(p, k);
+    let s: String = text(p, k).chars().take(120).collect();
     if s.is_empty() {
         return Err(format!("أدخل {label}"));
     }
-    if s.chars().count() > 300 {
-        return Err(format!("{label} طويل جداً"));
-    }
     Ok(s)
 }
-/// رقم صحيح؛ الغائب صفر، وغير الصحيح خطأ
 pub(crate) fn num(p: &Value, k: &str) -> R<i64> {
     match p.get(k) {
         None | Some(Value::Null) => Ok(0),
@@ -92,6 +135,13 @@ pub(crate) fn ranged(p: &Value, k: &str, min: i64, max: i64, label: &str) -> R<i
 pub(crate) fn money(p: &Value, k: &str, label: &str) -> R<i64> {
     ranged(p, k, 0, MAX_MONEY, label)
 }
+pub(crate) fn opt_money(p: &Value, k: &str, label: &str) -> R<Value> {
+    if has(p, k) {
+        Ok(Value::from(money(p, k, label)?))
+    } else {
+        Ok(Value::Null)
+    }
+}
 pub(crate) fn has(p: &Value, k: &str) -> bool {
     p.get(k).map(|v| !v.is_null()).unwrap_or(false)
 }
@@ -101,11 +151,11 @@ pub(crate) fn flag(p: &Value, k: &str) -> bool {
 pub(crate) fn list<'a>(p: &'a Value, k: &str) -> &'a [Value] {
     p.get(k).and_then(|v| v.as_array()).map(|v| v.as_slice()).unwrap_or(&[])
 }
-pub(crate) fn opt_id(id: i64) -> Value {
-    if id > 0 {
-        Value::from(id)
+pub(crate) fn cur(p: &Value) -> &'static str {
+    if text(p, "cur") == "usd" {
+        "usd"
     } else {
-        Value::Null
+        "main"
     }
 }
 pub(crate) fn gi(row: &Value, k: &str) -> i64 {
@@ -114,80 +164,107 @@ pub(crate) fn gi(row: &Value, k: &str) -> i64 {
 pub(crate) fn gs(row: &Value, k: &str) -> String {
     row.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string()
 }
-
-pub(crate) const NOW: &str = "datetime('now','localtime')";
+pub(crate) fn set(row: &mut Value, k: &str, v: impl Into<Value>) {
+    if let Some(m) = row.as_object_mut() {
+        m.insert(k.to_string(), v.into());
+    }
+}
+/// نص بحث آمن لـ LIKE
+pub(crate) fn like(p: &Value, k: &str) -> (String, String) {
+    let q = clean(&text(p, k)).replace(['%', '_'], "");
+    (q.clone(), format!("%{q}%"))
+}
+/// المجموع مفصولاً حسب العملة
+#[derive(Default, Clone, Copy)]
+pub(crate) struct Two {
+    pub main: i64,
+    pub usd: i64,
+}
+impl Two {
+    pub fn add(&mut self, cur: &str, v: i64) {
+        if cur == "usd" {
+            self.usd += v
+        } else {
+            self.main += v
+        }
+    }
+    pub fn json(&self) -> Value {
+        obj! {"main" => self.main, "usd" => self.usd}
+    }
+}
 
 impl App {
     pub fn open(path: &Path, backups: &Path) -> R<App> {
-        let db = Db::open(path)?;
         let app = App {
-            db,
+            db: Db::open(path)?,
             path: path.to_path_buf(),
             backups: backups.to_path_buf(),
-            user_id: None,
-            fails: 0,
-            locked_until: None,
+            sessions: HashMap::new(),
+            fails: HashMap::new(),
+            boot_id: admin::random_hex(4)?,
         };
         app.init()?;
         Ok(app)
     }
 
     pub(crate) fn init(&self) -> R<()> {
-        self.db.batch(
-            "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;",
-        )?;
-        let v = self.db.int("PRAGMA user_version", p![])?;
-        if v > 1 {
+        self.db.batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
+        if self.db.int("PRAGMA user_version", p![])? > 2 {
             return Err("قاعدة البيانات من إصدار أحدث من هذا البرنامج. حدّث البرنامج أولاً.".into());
         }
         self.db.batch(include_str!("schema.sql"))?;
-        self.db.batch("PRAGMA user_version=1;")
+        self.db.batch("PRAGMA user_version=2;")
     }
 
-    pub(crate) fn user(&self) -> R<User> {
-        let id = self.user_id.ok_or("سجّل الدخول أولاً")?;
-        let u = self
-            .db
-            .one("SELECT * FROM users WHERE id=? AND active=1", p![id])?
-            .ok_or("هذا الحساب موقوف")?;
+    pub(crate) fn user(&self, token: &str) -> R<User> {
+        let id = *self.sessions.get(token).ok_or("سجّل الدخول أولاً")?;
+        self.load_user(id)
+    }
+    pub(crate) fn load_user(&self, id: i64) -> R<User> {
+        let u = self.db.one("SELECT * FROM users WHERE id=? AND active=1 AND deleted=0", p![id])?.ok_or("سجّل الدخول أولاً")?;
+        let depts = self.db.rows("SELECT department_id d FROM user_departments WHERE user_id=?", p![id])?;
+        let admin = gi(&u, "admin") == 1;
         Ok(User {
             id,
             name: gs(&u, "name"),
-            admin: gi(&u, "admin") == 1,
+            admin,
             perms: gs(&u, "perms").split(',').filter(|s| !s.is_empty()).map(String::from).collect(),
-            department_id: gi(&u, "department_id"),
+            depts: if admin { vec![] } else { depts.iter().map(|d| gi(d, "d")).collect() },
         })
     }
 
     pub(crate) fn setting(&self, k: &str) -> R<String> {
-        Ok(self
-            .db
-            .one("SELECT value FROM settings WHERE key=?", p![k])?
-            .map(|r| gs(&r, "value"))
-            .unwrap_or_default())
+        Ok(self.db.one("SELECT value FROM settings WHERE key=?", p![k])?.map(|r| gs(&r, "value")).unwrap_or_default())
     }
     pub(crate) fn set_setting(&self, k: &str, v: &str) -> R<()> {
         self.db.exec("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", p![k, v])?;
         Ok(())
     }
+    pub(crate) fn scalar(&self, expr: &str) -> R<String> {
+        Ok(self.db.one(&format!("SELECT {expr} v"), p![])?.map(|r| gs(&r, "v")).unwrap_or_default())
+    }
 
-    /// المدخل الوحيد من الواجهة. كل عملية تُنفّذ كاملة أو لا تُنفّذ أبداً.
-    pub fn call(&mut self, action: &str, p: &Value) -> R<Value> {
+    /// المدخل الوحيد. كل عملية تُنفّذ كاملة أو لا تُنفّذ أبداً. remote = الطلب قادم من جهاز على الشبكة.
+    pub fn call(&mut self, token: &str, action: &str, p: &Value, remote: bool) -> R<Value> {
+        if remote && LOCAL_ONLY.contains(&action) {
+            return Err("هذه العملية من الحاسبة الرئيسية فقط".into());
+        }
         if !self.db.conn.is_autocommit() {
             self.db.batch("ROLLBACK")?;
         }
         // عمليات لا يمكن أن تكون داخل معاملة
         match action {
             "backup_now" => {
-                self.user()?.need("settings")?;
+                self.user(token)?.need_admin()?;
                 return self.backup("manual").map(Value::from);
             }
             "backup_restore" => {
-                let u = self.user()?;
-                if !u.admin {
-                    return Err("استعادة النسخة للمدير فقط".into());
-                }
+                self.user(token)?.need_admin()?;
                 return self.restore(&text(p, "file"));
+            }
+            "reset" => {
+                self.user(token)?.need_admin()?;
+                return self.reset(p);
             }
             "login" => {
                 let r = self.login(p)?;
@@ -197,9 +274,12 @@ impl App {
             _ => {}
         }
         self.db.batch("BEGIN IMMEDIATE")?;
-        match self.dispatch(action, p) {
+        match self.dispatch(token, action, p) {
             Ok(v) => {
-                self.db.batch("COMMIT")?;
+                if let Err(e) = self.db.batch("COMMIT") {
+                    let _ = self.db.batch("ROLLBACK");
+                    return Err(e);
+                }
                 Ok(v)
             }
             Err(e) => {
@@ -209,83 +289,103 @@ impl App {
         }
     }
 
-    fn dispatch(&mut self, action: &str, p: &Value) -> R<Value> {
-        // قبل تسجيل الدخول
+    fn dispatch(&mut self, token: &str, action: &str, p: &Value) -> R<Value> {
         match action {
-            "boot" => return self.boot(),
+            "boot" => return self.boot(token),
             "setup" => return self.setup(p),
             "recover" => return self.recover(p),
             "logout" => {
-                self.user_id = None;
+                self.sessions.remove(token);
                 return Ok(Value::Null);
             }
             _ => {}
         }
-        let u = self.user()?;
+        let u = self.user(token)?;
+        let u = &u;
         match action {
-            "me" => self.me(),
-            "password_change" => self.password_change(&u, p),
-            "settings_save" => self.settings_save(&u, p),
-            "backup_list" => self.backup_list(&u),
-            "users_list" => self.users_list(&u),
-            "user_save" => self.user_save(&u, p),
-            "departments" => self.departments(),
-            "department_save" => self.department_save(&u, p),
+            "pulse" => self.pulse(u),
+            "bell" => self.bell(u),
+            "bell_read" => self.bell_read(u),
+            "password_change" => self.password_change(u, p),
+            "settings_save" => self.settings_save(u, p),
+            "network" => self.network(u),
+            "network_save" => self.network_save(u, p),
+            "backup_list" => self.backup_list(u),
+            "accounts" => self.accounts(u),
+            "account_save" => self.account_save(u, p),
+            "account_state" => self.account_state(u, p),
+            "departments" => self.departments(u, p),
+            "department_save" => self.department_save(u, p),
 
-            "products" => self.products(&u, p),
-            "product_save" => self.product_save(&u, p),
-            "product_archive" => self.product_archive(&u, p),
-            "stock_adjust" => self.stock_adjust(&u, p),
-            "stock_moves" => self.stock_moves(&u, p),
-            "serials" => self.serials(&u, p),
-            "serials_add" => self.serials_add(&u, p),
-            "serial_edit" => self.serial_edit(&u, p),
-            "lookup" => self.lookup(&u, p),
-            "purchase_save" => self.purchase_save(&u, p),
-            "purchases" => self.purchases(&u, p),
-            "stocktake_open" => self.stocktake_open(&u, p),
-            "stocktake_get" => self.stocktake_get(&u, p),
-            "stocktake_scan" => self.stocktake_scan(&u, p),
-            "stocktake_set" => self.stocktake_set(&u, p),
-            "stocktake_close" => self.stocktake_close(&u, p),
-            "stocktakes" => self.stocktakes(&u),
-            "wallets" => self.wallets(&u),
-            "wallet_allocate" => self.wallet_allocate(&u, p),
-            "wallet_moves" => self.wallet_moves(&u, p),
+            "materials" => self.materials(u, p),
+            "product" => self.product_get(u, p),
+            "product_save" => self.product_save(u, p),
+            "product_delete" => self.product_delete(u, p),
+            "images" => self.images(p),
+            "inventory" => self.inventory(u, p),
+            "lines" => self.lines(u),
+            "serials" => self.serials(u, p),
+            "serials_add" => self.serials_add(u, p),
+            "serial_delete" => self.serial_delete(u, p),
+            "damaged" => self.damaged(u),
+            "damaged_move" => self.damaged_move(u, p),
+            "stocktake" => self.stocktake(u, p),
+            "stocktake_save" => self.stocktake_save(u, p),
+            "sheets" => self.sheets(u),
+            "sheet" => self.sheet(u, p),
+            "sheet_apply" => self.sheet_apply(u, p),
+            "balances" => self.balances(u),
+            "balance_ledger" => self.balance_ledger(u, p),
+            "balance_action" => self.balance_action(u, p),
 
-            "customers" => self.customers(&u, p),
-            "customer_save" => self.customer_save(&u, p),
-            "sale_create" => self.sale_create(&u, p),
-            "sale_pay" => self.sale_pay(&u, p),
-            "sale_cancel" => self.sale_cancel(&u, p),
-            "invoice" => self.invoice(&u, p),
-            "invoices" => self.invoices(&u, p),
-            "return_save" => self.return_save(&u, p),
-            "returns" => self.returns(&u, p),
-            "notices" => self.notices(&u),
-            "notices_seen" => self.notices_seen(&u),
-            "report" => self.report(&u, p),
+            "pos" => self.pos(u, p),
+            "checkout" => self.checkout(u, p),
+            "sell_balance" => self.sell_balance(u, p),
+            "invoice" => self.invoice(u, p),
+            "pending" => self.pending(u),
+            "confirm" => self.confirm(u, p),
+            "cancel" => self.cancel(u, p),
+            "item_remove" => self.item_remove(u, p),
+            "cashier_note" => self.cashier_note(u, p),
+            "returnable" => self.returnable(u, p),
+            "return_save" => self.return_save(u, p),
+            "returns" => self.returns(u, p),
+
+            "shift_open" => self.shift_open(u),
+            "shift_close" => self.shift_close(u, p),
+            "shifts" => self.shifts(u, p),
+            "shift" => self.shift(u, p),
+            "customers" => self.customers(u, p),
+            "customer_invoices" => self.customer_invoices(u, p),
+            "debts" => self.debts(u, p),
+            "debt_person" => self.debt_person(u, p),
+            "debt_pay" => self.debt_pay(u, p),
+            "purchase_data" => self.purchase_data(u),
+            "purchase_save" => self.purchase_save(u, p),
+            "purchase" => self.purchase(u, p),
+            "purchases" => self.purchases(u, p),
+            "purchase_cancel" => self.purchase_cancel(u, p),
+            "sales_log" => self.sales_log(u, p),
             _ => Err("عملية غير معروفة".into()),
         }
     }
 
-    pub(crate) fn lock_check(&self) -> R<()> {
-        if let Some(t) = self.locked_until {
-            if t > Instant::now() {
+    pub(crate) fn lock_check(&self, who: &str) -> R<()> {
+        if let Some((_, Some(t))) = self.fails.get(who) {
+            if *t > Instant::now() {
                 return Err("محاولات كثيرة خاطئة. انتظر نصف دقيقة ثم حاول مجدداً.".into());
             }
         }
         Ok(())
     }
-    pub(crate) fn failed(&mut self) {
-        self.fails += 1;
-        if self.fails >= 5 {
-            self.fails = 0;
-            self.locked_until = Some(Instant::now() + Duration::from_secs(30));
+    pub(crate) fn failed(&mut self, who: &str) {
+        if self.fails.len() > 1000 {
+            self.fails.clear();
         }
-    }
-    pub(crate) fn logged_in(&mut self, id: i64) {
-        self.fails = 0;
-        self.user_id = Some(id);
+        let e = self.fails.entry(who.to_string()).or_insert((0, None));
+        e.0 += 1;
+        if e.0 >= 5 {
+            *e = (0, Some(Instant::now() + Duration::from_secs(30)));
+        }
     }
 }
