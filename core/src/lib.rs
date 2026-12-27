@@ -255,6 +255,8 @@ impl App {
             "backup_list" => self.backup_list(u),
 
             "find" => self.find(u, p),
+            "shortcuts" => self.shortcuts(),
+            "shortcuts_save" => self.shortcuts_save(p),
             "products" => self.products(u, p),
             "product_save" => self.product_save(u, p),
             "product_delete" => self.product_delete(u, p),

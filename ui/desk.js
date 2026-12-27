@@ -9,7 +9,7 @@ function desk(el, kind) {
   el.innerHTML = `<div class="desk ${buy ? 'buy' : ''}">
     <div class="who-row ${buy ? 'w3' : ''}"><label>${buy ? 'اسم المجهز' : 'اسم الزبون'}<input type="text" name="name" list="names" autocomplete="off" placeholder="اختياري"></label><label>رقم الهاتف<input type="text" name="phone" inputmode="tel" autocomplete="off" placeholder="اختياري" ${LTR}></label>${buy ? '<label>ملاحظات<input type="text" name="notes" autocomplete="off" placeholder="اختياري"></label>' : ''}<datalist id="names"></datalist></div>
     <div class="scan"><input type="text" data-scan name="scan" autocomplete="off" spellcheck="false" aria-label="بحث أو باركود" placeholder="🔍 امسح الباركود أو اكتب اسم المادة   (F2)"><div class="drop" hidden></div></div>
-    <div class="mid">${buy ? `<form class="panel" id="nb"><h2>➕ مادة جديدة</h2>${inp('الباركود (فارغ = تلقائي)', 'n_code', '', LTR)}${inp('اسم المادة', 'n_name')}${inp('العدد', 'n_qty', '1', 'inputmode="numeric"')}<div class="g2">${inp('سعر الشراء', 'n_cost', '', 'inputmode="numeric"')}${inp('سعر البيع', 'n_price', '', 'inputmode="numeric"')}</div><button>إضافة إلى القائمة</button></form>` : ''}<div class="sheet"><div class="in"><div class="r h"><span>ت</span><span>المادة</span><span>الباركود</span><span>العدد</span>${buy ? '<span>سعر الشراء</span><span>سعر البيع</span>' : '<span>السعر</span>'}<span>المجموع</span><span></span></div><div id="rows"></div></div></div></div>
+    <div class="mid">${buy ? `<form class="panel" id="nb"><h2>➕ مادة جديدة</h2>${inp('الباركود (فارغ = تلقائي)', 'n_code', '', LTR)}${inp('اسم المادة', 'n_name')}${inp('العدد', 'n_qty', '1', 'inputmode="numeric"')}<div class="g2">${inp('سعر الشراء', 'n_cost', '', 'inputmode="numeric"')}${inp('سعر البيع', 'n_price', '', 'inputmode="numeric"')}</div><button>إضافة إلى القائمة</button></form>` : ''}<div class="sheet"><div class="in"><div class="r h"><span>ت</span><span>المادة</span><span>الباركود</span><span>العدد</span>${buy ? '<span>سعر الشراء</span><span>سعر البيع</span>' : '<span>السعر</span>'}<span>المجموع</span><span></span></div><div id="rows"></div></div>${buy ? '' : `<div class="quick" hidden></div><button type="button" class="orb" aria-label="اختصارات المواد" aria-expanded="false" title="اختصارات المواد (F4)">⚡</button>`}</div></div>
     <div class="foot"><div class="sumb"><small>عدد القطع</small><b class="num" id="pcs"></b></div><div class="sumb t"><small id="tl">المجموع</small><b id="tot"></b></div>
       ${buy ? '' : `<div class="pay"><label>الخصم<input type="text" name="disc" autocomplete="off" placeholder="0 أو 10%"></label></div><div class="pay"><div class="seg" role="group" aria-label="طريقة الدفع"><button type="button" data-debt="0">نقدي</button><button type="button" data-debt="1">دين</button></div><label id="pd">المدفوع الآن<input type="text" name="paid" inputmode="numeric" placeholder="0"></label></div>`}
       <div class="side"><button type="button" class="lite s" id="clr">🗑️ إفراغ</button>${buy ? '' : '<button type="button" class="lite s" id="again">🖨️ آخر وصل</button>'}</div>
@@ -120,6 +120,20 @@ function desk(el, kind) {
     on(el, 'click', '[data-debt]', b => { d.debt = b.dataset.debt === '1'; sums(); if (d.debt) (d.name ? $('[name=paid]', el) : nm).focus(); else scan.focus(); });
     $('#again', el).onclick = e => run(() => { if (!S.last) throw 'لم تُحفظ فاتورة منذ فتح البرنامج'; return printSale(S.last); }, e.currentTarget);
   }
+  // دائرة الاختصارات: تبقى مفتوحة أثناء الإضافة، وتُغلق بالضغط عليها أو خارجها
+  let toggle = () => 0;
+  if (!buy) {
+    let list = []; const orb = $('.orb', el), q = $('.quick', el);
+    const paint = () => { q.innerHTML = `<header><b>⚡ الاختصارات</b><button type="button" class="lite s" data-cfg>✏️ تخصيص</button></header>${list.length ? `<div class="tiles">${list.map((p, i) => `<button type="button" data-k="${i}"><span>${h(p.label || p.name)}</span><b>${fmt(p.price)}</b></button>`).join('')}</div>` : '<p class="muted">لا توجد اختصارات بعد. اضغط «تخصيص» لإضافة المواد التي تبيعها كثيراً.</p>'}`; };
+    toggle = (open = q.hidden) => { q.hidden = !open; orb.classList.toggle('on', open); orb.setAttribute('aria-expanded', open); orb.textContent = open ? '✕' : '⚡'; if (open) run(async () => { list = await call('shortcuts'); paint(); }); };
+    orb.onclick = () => { toggle(); scan.focus(); };
+    q.addEventListener('mousedown', e => e.preventDefault());
+    on(q, 'click', '[data-k]', b => add({ ...list[+b.dataset.k] }));
+    on(q, 'click', '[data-cfg]', () => shortcutsDialog(list, r => { list = r; paint(); }));
+    el.addEventListener('mousedown', e => { if (!q.hidden && !e.target.closest('.quick,.orb')) toggle(false); });
+    el.addEventListener('keydown', e => { if (e.key === 'Escape' && !q.hidden) toggle(false); });
+    paint();
+  }
   $('#clr', el).onclick = () => { if (!d.rows.length) { d = blank(); fill(); return scan.focus(); } ask('إفراغ القائمة', 'ستُحذف كل السطور غير المحفوظة.', '🗑️ إفراغ', () => { d = blank(); fill(); setTimeout(() => scan.focus()); }); };
   const save = () => run(async () => {
     if (document.activeElement && box.contains(document.activeElement)) document.activeElement.blur();
@@ -136,6 +150,31 @@ function desk(el, kind) {
     try { await printSale(v); } catch (e) { toast(`الفاتورة محفوظة لكن الوصل لم يُطبع. ${why(e)}`, true); }
   }, $('#save', el));
   $('#save', el).onclick = save;
-  hot = { F2: () => scan.focus(), F9: save };
+  hot = { F2: () => scan.focus(), F9: save, ...(buy ? {} : { F4: () => { toggle(); scan.focus(); } }) };
   fill(); scan.focus();
+}
+
+/** تخصيص الاختصارات: إضافة بالبحث أو السكنر، واسم قصير، وترتيب، وحذف */
+function shortcutsDialog(cur, done) {
+  let rows = cur.map(p => ({ ...p })), found = [], n = 0;
+  modal({
+    title: '✏️ تخصيص الاختصارات', ok: '💾 حفظ', wide: true,
+    body: `<input type="text" name="sq" autocomplete="off" autofocus aria-label="إضافة مادة" placeholder="🔍 ابحث عن مادة أو امسح باركودها لإضافتها"><div class="pick"></div><div class="keys"></div>`,
+    onOpen: m => {
+      const sq = $('[name=sq]', m.el), pick = $('.pick', m.el), keys = $('.keys', m.el);
+      const paint = () => { keys.innerHTML = rows.map((p, i) => `<div data-i="${i}"><input type="text" maxlength="40" value="${h(p.label)}" placeholder="${h(p.name)}" aria-label="الاسم القصير لمادة ${h(p.name)}"><span class="muted sm">${h(p.name)}</span><b>${N(p.price)}</b><button type="button" class="lite s" data-m="-1" aria-label="تقديم" ${i ? '' : 'disabled'}>▲</button><button type="button" class="lite s" data-m="1" aria-label="تأخير" ${i < rows.length - 1 ? '' : 'disabled'}>▼</button><button type="button" class="lite s" data-rm aria-label="حذف الاختصار">✕</button></div>`).join('') || '<p class="empty">أضف المواد التي تبيعها كثيراً، أو التي ليس عليها باركود.</p>'; };
+      const add = p => { sq.value = ''; found = []; n++; pick.innerHTML = ''; sq.focus(); if (rows.some(x => x.id === p.id)) return toast('المادة موجودة في الاختصارات'); if (rows.length >= 60) return toast('60 اختصاراً كحد أقصى', true); rows.push({ ...p, label: '' }); paint(); keys.lastElementChild.scrollIntoView({ block: 'nearest' }); };
+      const look = () => run(async () => { const q = sq.value.trim(), k = ++n; const r = q ? await call('find', { q }) : { list: [] }; if (k !== n) return; found = r.exact ? [r.exact] : r.list; pick.innerHTML = found.map((p, i) => `<button type="button" class="lite" data-p="${i}">➕ ${h(p.name)} <span class="muted">${N(p.price)}</span></button>`).join('') || (q ? '<span class="muted">لا توجد مادة بهذا الاسم أو الباركود</span>' : ''); return r; });
+      sq.addEventListener('input', debounce(look));
+      sq.addEventListener('keydown', async e => { if (e.key !== 'Enter') return; e.preventDefault(); if (!sq.value.trim()) return; const r = await look(); if (r && (r.exact || r.list.length === 1)) add(r.exact || r.list[0]); });
+      on(pick, 'click', '[data-p]', b => add(found[+b.dataset.p]));
+      const at = b => +b.closest('[data-i]').dataset.i;
+      keys.addEventListener('input', e => { rows[at(e.target)].label = e.target.value; });
+      keys.addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.matches('input')) { e.preventDefault(); sq.focus(); } });
+      on(keys, 'click', '[data-rm]', b => { rows.splice(at(b), 1); paint(); });
+      on(keys, 'click', '[data-m]', b => { const i = at(b), j = i + +b.dataset.m; [rows[i], rows[j]] = [rows[j], rows[i]]; paint(); const nb = $(`[data-i="${j}"] [data-m="${b.dataset.m}"]`, keys); if (nb && !nb.disabled) nb.focus(); });
+      paint();
+    },
+    onOk: async () => { done(await call('shortcuts_save', { items: rows.map(p => ({ id: p.id, label: p.label })) })); toast('حُفظت الاختصارات'); },
+  });
 }

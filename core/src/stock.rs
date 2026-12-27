@@ -21,6 +21,24 @@ impl App {
         Ok(obj! {"exact" => exact.unwrap_or(Value::Null), "list" => rows})
     }
 
+    /// اختصارات صفحة البيع، بالسعر الحالي لكل مادة. المادة المحذوفة لا تظهر.
+    pub(crate) fn shortcuts(&self) -> R<Value> {
+        Ok(self.db.rows("SELECT p.id,p.name,COALESCE(p.barcode,'') barcode,p.price,p.qty,s.label FROM shortcuts s JOIN products p ON p.id=s.product_id WHERE p.active=1 ORDER BY s.pos", p![])?.into())
+    }
+
+    pub(crate) fn shortcuts_save(&self, p: &Value) -> R<Value> {
+        let items = list(p, "items");
+        if items.len() > 60 {
+            return Err("60 اختصاراً كحد أقصى".into());
+        }
+        self.db.exec("DELETE FROM shortcuts", p![])?;
+        for (n, i) in items.iter().enumerate() {
+            let label: String = text(i, "label").chars().take(40).collect();
+            self.db.exec("INSERT OR IGNORE INTO shortcuts(pos,product_id,label) SELECT ?,id,? FROM products WHERE id=? AND active=1", p![n as i64, label, num(i, "id")?])?;
+        }
+        self.shortcuts()
+    }
+
     pub(crate) fn products(&self, u: &User, p: &Value) -> R<Value> {
         u.need("stock")?;
         let mut args = vec![];

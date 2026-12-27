@@ -154,6 +154,20 @@ fn debtor_account() {
     assert_eq!(t.app.db.int("SELECT COUNT(*) FROM customers c WHERE balance<>(SELECT COALESCE(SUM(amount),0) FROM ledger WHERE customer_id=c.id)", p![]).unwrap(), 0);
 }
 
+#[test]
+fn shortcuts() {
+    let mut t = T::new("shortcuts");
+    let (a, b) = (t.product("ماء", "1", 250, 100, 10), t.product("كيس", "2", 100, 50, 10));
+    let set = |x: Vec<(i64, &str)>| obj! {"items" => x.into_iter().map(|(id, l)| obj! {"id" => id, "label" => l}).collect::<Vec<_>>()};
+    t.ok("shortcuts_save", set(vec![(b, "كيس صغير"), (a, ""), (b, "مكرر"), (999, "غير موجود")]));
+    let r = t.ok("shortcuts", obj! {});
+    let ids: Vec<i64> = r.as_array().unwrap().iter().map(|x| i(x, "id")).collect();
+    assert_eq!(ids, [b, a]);
+    assert_eq!(s(&r.as_array().unwrap()[0], "label"), "كيس صغير");
+    t.ok("product_delete", obj! {"id" => b});
+    assert_eq!(t.ok("shortcuts", obj! {}).as_array().unwrap().len(), 1);
+}
+
 /// قاعدة بيانات الإصدار 1.0.0 تُرقّى وتبقى فواتيرها
 #[test]
 fn upgrade_from_first_version() {

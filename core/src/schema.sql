@@ -10,6 +10,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS ix_products_barcode ON products(barcode) WHERE
 -- البحث يمشي على هذا الفهرس بالترتيب ويتوقف عند اكتمال الصفحة، فيبقى سريعاً مع مئات آلاف المواد
 CREATE INDEX IF NOT EXISTS ix_products_norm ON products(active, norm);
 CREATE INDEX IF NOT EXISTS ix_products_low ON products(norm) WHERE active=1 AND qty<=min_qty;
+-- اختصارات صفحة البيع بالترتيب
+CREATE TABLE IF NOT EXISTS shortcuts(pos INTEGER PRIMARY KEY, product_id INTEGER NOT NULL UNIQUE REFERENCES products(id), label TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS customers(
   id INTEGER PRIMARY KEY, name TEXT NOT NULL, norm TEXT NOT NULL, phone TEXT NOT NULL DEFAULT '', balance INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS ix_customers_norm ON customers(norm);
