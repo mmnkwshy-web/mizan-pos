@@ -23,38 +23,33 @@ function listPage(el, { title, action, hint, dates, extra = '', buttons = '', he
   return { load, of };
 }
 
-// ---- المخزن ----
+// ---- المخزن: نموذج طولي بجانب القائمة ----
 function stockPage(el) {
-  const p = listPage(el, {
-    title: '📦 المخزن', action: 'products', hint: 'اسم المادة أو الباركود', extra: chk('الناقص فقط', 'low'), buttons: '<button type="button" class="gold" id="new">➕ مادة جديدة</button>',
-    params: e => ({ low: val(e, 'low') }), heads: ['المادة', 'الباركود', 'سعر الشراء', 'سعر البيع', 'العدد', ''], none: 'لا توجد مواد',
+  el.innerHTML = `<div class="split"><form class="panel" id="pf"><h2></h2>${inp('الباركود (فارغ = تلقائي)', 'barcode', '', LTR)}${inp('اسم المادة', 'name')}${inp('العدد في المخزن', 'qty', '', 'inputmode="numeric"')}${inp('سعر الشراء', 'cost', '', 'inputmode="numeric"')}${inp('سعر البيع', 'price', '', 'inputmode="numeric"')}${inp('نبّهني إذا وصل العدد إلى', 'min_qty', '', 'inputmode="numeric"')}<button class="gold">💾 حفظ</button><button type="button" class="lite" id="pc">إلغاء التعديل</button></form><div id="ls"></div></div>`;
+  const f = $('#pf', el), ls = $('#ls', el), F = ['barcode', 'name', 'qty', 'cost', 'price', 'min_qty'], at = k => $(`[name="${k}"]`, f); let id = 0;
+  const p = listPage(ls, {
+    title: '📦 المخزن', action: 'products', hint: 'اسم المادة أو الباركود', extra: chk('الناقص فقط', 'low'),
+    params: e => ({ low: val(e, 'low') }), heads: ['المادة', 'الباركود', 'الشراء', 'البيع', 'العدد', ''], none: 'لا توجد مواد',
     stats: r => stat('عدد المواد', N(r.count)) + (S.me.admin ? stat('القطع', N(r.pieces)) + stat('قيمة المخزن بالشراء', M(r.cost)) + stat('قيمته بالبيع', M(r.price)) : ''),
-    row: x => [`<b>${h(x.name)}</b>`, X(x.barcode), N(x.cost), N(x.price), x.qty <= x.min_qty ? `<span class="badge r">${N(x.qty)}</span>` : N(x.qty), act('<button type="button" class="s" data-lab>🏷️ طباعة الباركود</button> <button type="button" class="lite s" data-ed>تعديل</button> <button type="button" class="lite s" data-rm>حذف</button>')],
+    row: x => [`<b>${h(x.name)}</b>`, X(x.barcode), N(x.cost), N(x.price), x.qty <= x.min_qty ? `<span class="badge r">${N(x.qty)}</span>` : N(x.qty), act('<button type="button" class="s" data-lab>🏷️ باركود</button> <button type="button" class="lite s" data-ed>تعديل</button> <button type="button" class="lite s" data-rm>حذف</button>')],
   });
-  $('#new', el).onclick = () => productDialog({}, p.load);
-  on(el, 'click', '[data-ed]', b => productDialog(p.of(b), p.load));
-  on(el, 'click', '[data-lab]', b => labelsDialog([p.of(b)]));
-  on(el, 'click', '[data-rm]', b => { const x = p.of(b); ask('حذف المادة', `ستُحذف «${x.name}» من المخزن. الفواتير القديمة تبقى كما هي.`, '🗑️ حذف', async () => { await call('product_delete', { id: x.id }); p.load(); }); });
-}
-function productDialog(x, done) {
-  modal({
-    title: x.id ? 'تعديل المادة' : 'مادة جديدة', ok: '💾 حفظ', extra: '<button type="button" class="lite" id="sl">حفظ وطباعة الباركود</button>',
-    body: `${inp('اسم المادة', 'name', x.name, 'autofocus')}${inp('الباركود (امسحه، أو اتركه فارغاً ليتولد تلقائياً)', 'barcode', x.barcode, LTR)}<div class="g2">${inp('سعر الشراء', 'cost', x.id ? fmt(x.cost) : '', 'inputmode="numeric"')}${inp('سعر البيع', 'price', x.id ? fmt(x.price) : '', 'inputmode="numeric"')}${inp('العدد في المخزن', 'qty', x.id ? fmt(x.qty) : '', 'inputmode="numeric"')}${inp('نبّهني إذا وصل العدد إلى', 'min_qty', fmt(x.min_qty), 'inputmode="numeric"')}</div>`,
-    onOpen: m => {
-      m.save = async () => { const n = k => int(val(m.el, k)); const r = await call('product_save', { id: x.id || 0, name: val(m.el, 'name'), barcode: val(m.el, 'barcode'), cost: n('cost'), price: n('price'), qty: n('qty'), min_qty: n('min_qty') }); toast('حُفظت المادة'); done(); return r; };
-      // السكنر يرسل Enter بعد الباركود: ينتقل للخانة التالية بدل الحفظ
-      $('[name=barcode]', m.el).addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); $('[name=cost]', m.el).focus(); } });
-      $('#sl', m.el).onclick = e => run(async () => { const r = await m.save(); m.close(); labelsDialog([r]); }, e.currentTarget);
-    },
-    onOk: m => m.save(),
-  });
+  const fill = (x = {}) => { id = x.id || 0; F.forEach(k => at(k).value = k === 'name' || k === 'barcode' ? x[k] || '' : id ? fmt(x[k]) : ''); $('h2', f).textContent = id ? '✏️ تعديل المادة' : '➕ مادة جديدة'; $('#pc', f).hidden = !id; };
+  F.forEach((k, i) => at(k).addEventListener('keydown', e => { if (e.key === 'Enter' && i < F.length - 1) { e.preventDefault(); at(F[i + 1]).focus(); at(F[i + 1]).select(); } }));
+  f.addEventListener('submit', e => { e.preventDefault(); run(async () => { const n = k => int(val(f, k)); await call('product_save', { id, name: val(f, 'name'), barcode: val(f, 'barcode'), cost: n('cost'), price: n('price'), qty: n('qty'), min_qty: n('min_qty') }); toast(id ? 'حُفظ التعديل' : 'أُضيفت المادة'); fill(); at('barcode').focus(); p.load(); }, $('button.gold', f)); });
+  $('#pc', f).onclick = () => { fill(); at('barcode').focus(); };
+  // المسح داخل النموذج يملأ خانة الباركود، وخارجه يبحث في القائمة
+  const search = onScan; onScan = code => { if (f.contains(document.activeElement)) { at('barcode').value = code; at('name').focus(); } else search(code); };
+  on(ls, 'click', '[data-ed]', b => { fill(p.of(b)); at('name').focus(); at('name').select(); });
+  on(ls, 'click', '[data-lab]', b => labelsDialog([p.of(b)]));
+  on(ls, 'click', '[data-rm]', b => { const x = p.of(b); ask('حذف المادة', `ستُحذف «${x.name}» من المخزن. الفواتير القديمة تبقى كما هي.`, '🗑️ حذف', async () => { await call('product_delete', { id: x.id }); if (id === x.id) fill(); p.load(); }); });
+  fill();
 }
 
 // ---- سجل البيع ----
 const saleTag = x => (x.returned ? (x.returned >= x.total && x.total ? '<span class="badge r">مرتجعة</span> ' : '<span class="badge r">فيها مرتجع</span> ') : '') + (x.debt ? '<span class="badge g">دين</span>' : '<span class="badge">نقدي</span>');
 const salesPage = el => listPage(el, {
   title: '🧾 سجل البيع', action: 'sales', hint: 'رقم الفاتورة أو اسم الزبون أو هاتفه', dates: '0', heads: ['الرقم', 'الوقت', 'الزبون', 'القطع', 'المجموع', 'الدين', 'البائع', 'النوع'], none: 'لا توجد فواتير في هذه الفترة',
-  stats: r => stat('الفواتير', N(r.count)) + stat('المبيعات', M(r.total)) + stat('ديون البيع', M(r.debt)) + ('cash' in r ? stat('المرتجع', M(r.returned)) + stat('تسديد ديون', M(r.settled)) + stat('المقبوض نقداً', M(r.cash)) : '') + ('profit' in r ? stat('الربح', M(r.profit)) : ''),
+  stats: r => stat('الفواتير', N(r.count)) + stat('المبيعات', M(r.total)) + (r.discount ? stat('الخصومات', M(r.discount)) : '') + stat('ديون البيع', M(r.debt)) + ('cash' in r ? stat('المرتجع', M(r.returned)) + stat('تسديد ديون', M(r.settled)) + stat('المقبوض نقداً', M(r.cash)) : '') + ('profit' in r ? stat('الربح', M(r.profit)) : ''),
   row: x => [`<b>${N(x.id)}</b>`, T(x.at), h(x.name) || '<span class="muted">زبون نقدي</span>', N(x.pieces), N(x.total), x.debt ? N(x.debt) : '-', h(x.user), saleTag(x)],
   open: (x, load) => run(async () => saleDialog(await call('sale', { id: x.id }), load)),
 });
@@ -65,7 +60,7 @@ function saleDialog(v, done = () => 0) {
     extra: `<button type="button" id="pr">🖨️ طباعة الوصل</button>${left ? '<button type="button" class="lite" id="rt">↩️ إرجاع مواد</button>' : ''}`,
     body: `<div class="meta"><div>الوقت: ${T(v.at)}</div><div>البائع: <b>${h(v.user)}</b></div><div>الزبون: <b>${h(v.name) || 'زبون نقدي'}</b></div><div>الهاتف: ${X(v.phone)}</div></div>
       ${table(['المادة', 'الباركود', 'العدد', 'السعر', 'المجموع', 'المرتجع'], v.items.map(i => tr([h(i.name), X(i.barcode), N(i.qty), N(i.price), N(i.qty * i.price), `<span class="done">${i.returned ? N(i.returned) : '-'}</span><input type="text" inputmode="numeric" name="r${i.id}" value="0" aria-label="عدد المرتجع من ${h(i.name)}" hidden ${i.qty > i.returned ? '' : 'disabled'}>`])))}
-      <div style="margin-top:12px"><div class="tot"><span>المجموع</span><span>${M(v.total)}</span></div>${v.debt ? `<div class="tot"><span>المدفوع عند البيع</span><span>${M(v.paid)}</span></div><div class="tot red"><span>سُجل ديناً</span><span>${M(v.debt)}</span></div>` : ''}${v.returns.map(r => `<div class="tot red"><span>مرتجع ${T(r.at)} (${h(r.user)})</span><span>${M(r.cash + r.debt)}</span></div>`).join('')}</div>`,
+      <div style="margin-top:12px">${v.discount ? `<div class="tot"><span>قبل الخصم</span><span>${M(v.total + v.discount)}</span></div><div class="tot"><span>الخصم</span><span>${M(v.discount)}</span></div>` : ''}<div class="tot"><span>المجموع</span><span>${M(v.total)}</span></div>${v.debt ? `<div class="tot"><span>المدفوع عند البيع</span><span>${M(v.paid)}</span></div><div class="tot red"><span>سُجل ديناً</span><span>${M(v.debt)}</span></div>` : ''}${v.returns.map(r => `<div class="tot red"><span>مرتجع ${T(r.at)} (${h(r.user)})</span><span>${M(r.cash + r.debt)}</span></div>`).join('')}</div>`,
   });
   $('#pr', m.el).onclick = e => run(() => printSale(v), e.currentTarget);
   const rt = $('#rt', m.el); let armed = false;
@@ -92,25 +87,29 @@ function buyDialog(v, done = () => 0) {
 }
 
 // ---- المديونون ----
+const KIND = { sale: 'بيع بالدين', pay: 'تسديد', return: 'إرجاع بضاعة', add: 'دين مسجل يدوياً', edit: 'تعديل المبلغ', delete: 'حذف الدين' };
 function debtorsPage(el) {
   const p = listPage(el, {
     title: '📒 المديونون', action: 'debtors', hint: 'اسم المديون أو هاتفه', heads: ['الاسم', 'الهاتف', 'الدين', 'آخر حركة', ''], none: 'لا يوجد مديونون', buttons: '<button type="button" class="gold" id="new">➕ تسجيل دين</button>',
     stats: r => stat('عدد المديونين', N(r.count)) + stat('مجموع الديون', M(r.total)),
-    row: x => [`<b>${h(x.name)}</b>`, X(x.phone), `<b class="red">${M(x.balance)}</b>`, T(x.last), act('<button type="button" class="s" data-pay>💵 تسديد</button> <button type="button" class="lite s" data-log>السجل</button>')],
+    row: x => [`<b>${h(x.name)}</b>`, X(x.phone), `<b class="red">${M(x.balance)}</b>`, T(x.last), act('<button type="button" class="s" data-pay>💵 استلام مبلغ</button> <button type="button" class="lite s" data-ed>تعديل</button> <button type="button" class="lite s" data-rm>حذف</button>')],
+    open: x => account(x.id),
   });
   const after = r => { p.load(); toast(`سُجل. الدين المتبقي ${fmt(r.balance)}`); printCanvas(drawPayment(r)).catch(e => toast(`سُجل المبلغ لكن الوصل لم يُطبع. ${why(e)}`, true)); };
-  on(el, 'click', '[data-pay]', b => { const x = p.of(b); modal({ title: `تسديد من ${x.name}`, ok: '💾 حفظ وطباعة وصل', body: `<p>الدين الحالي: <b class="red">${M(x.balance)}</b></p>${inp('المبلغ المستلم', 'amount', fmt(x.balance), 'inputmode="numeric"')}${inp('ملاحظة', 'note')}`, onOk: async m => after(await call('debt_change', { pay: true, id: x.id, amount: int(val(m.el, 'amount'), 'المبلغ'), note: val(m.el, 'note') })) }); });
-  on(el, 'click', '[data-log]', b => { const x = p.of(b); go('debt_log', { id: x.id, name: x.name }); });
-  $('#new', el).onclick = () => modal({ title: 'تسجيل دين بلا فاتورة', ok: '💾 حفظ', body: `${inp('اسم المديون', 'name')}${inp('رقم الهاتف', 'phone', '', LTR)}${inp('المبلغ', 'amount', '', 'inputmode="numeric"')}${inp('ملاحظة', 'note')}`, onOk: async m => after(await call('debt_change', { name: val(m.el, 'name'), phone: digits(val(m.el, 'phone')), amount: int(val(m.el, 'amount'), 'المبلغ'), note: val(m.el, 'note') })) });
-}
-const KIND = { sale: ['بيع بالدين', 'g'], pay: ['تسديد', ''], return: ['إرجاع بضاعة', ''], add: ['دين مسجل يدوياً', 'g'] };
-function debtLogPage(el, who) {
-  listPage(el, {
-    title: `📖 سجل المديونين${who ? `: ${h(who.name)}` : ''}`, action: 'debt_log', hint: 'اسم المديون أو هاتفه', dates: who ? 'all' : 'm', params: () => ({ customer: who ? who.id : 0 }), buttons: who ? '<button type="button" class="lite" id="all">عرض الكل</button>' : '',
-    heads: ['الوقت', 'الاسم', 'الحركة', 'المبلغ', 'الدين بعدها', 'المستخدم', 'ملاحظة'], none: 'لا توجد حركات في هذه الفترة', stats: r => stat('الحركات', N(r.count)) + stat('ديون جديدة', M(r.added)) + stat('المسدد', M(r.paid)),
-    row: x => [T(x.at), `<b>${h(x.name)}</b>`, `<span class="badge ${KIND[x.kind][1]}">${KIND[x.kind][0]}</span>${x.sale_id ? ` <span class="muted sm">فاتورة ${N(x.sale_id)}</span>` : ''}`, `<b class="${x.amount > 0 ? 'red' : 'grn'}">${x.amount > 0 ? '+' : '−'} ${N(Math.abs(x.amount))}</b>`, N(x.balance), h(x.user), h(x.note) || '-'],
+  on(el, 'click', '[data-pay]', b => { const x = p.of(b); modal({
+    title: `استلام مبلغ من ${x.name}`, ok: '💾 حفظ وطباعة وصل', body: `<p>الدين الحالي: <b class="red">${M(x.balance)}</b></p>${inp('المبلغ الذي أعطاه', 'amount', '', 'inputmode="numeric"')}<p>المتبقي بعده: <b id="lf">${M(x.balance)}</b></p>${inp('ملاحظة', 'note')}`,
+    onOpen: m => $('[name=amount]', m.el).addEventListener('input', e => { let v = x.balance; try { v -= int(e.target.value); } catch { } $('#lf', m.el).innerHTML = v < 0 ? '<span class="red">المبلغ أكبر من الدين</span>' : M(v); }),
+    onOk: async m => after(await call('debt_change', { pay: true, id: x.id, amount: int(val(m.el, 'amount'), 'المبلغ'), note: val(m.el, 'note') })),
+  }); });
+  on(el, 'click', '[data-ed]', b => { const x = p.of(b); modal({ title: 'تعديل حساب المديون', ok: '💾 حفظ', body: `${inp('الاسم', 'name', x.name)}${inp('رقم الهاتف', 'phone', x.phone, LTR)}${inp('مبلغ الدين', 'balance', fmt(x.balance), 'inputmode="numeric"')}<p class="muted sm">غيّر المبلغ هنا لتصحيح خطأ فقط. إذا أعطاك الزبون نقوداً فاستعمل «استلام مبلغ» حتى تُحسب في المقبوض.</p>`, onOk: async m => { await call('debtor_save', { id: x.id, name: val(m.el, 'name'), phone: digits(val(m.el, 'phone')), balance: int(val(m.el, 'balance'), 'مبلغ الدين') }); toast('حُفظ التعديل'); p.load(); } }); });
+  on(el, 'click', '[data-rm]', b => { const x = p.of(b); ask('حذف المديون', `سيُلغى دين «${x.name}» وقدره ${fmt(x.balance)} ويختفي من القائمة، ولن يُحسب مبلغاً مقبوضاً. فواتيره تبقى في سجل البيع.`, '🗑️ حذف', async () => { await call('debtor_delete', { id: x.id }); toast('حُذف المديون'); p.load(); }); });
+  /** تفاصيل الحساب، وفيها حذف تسديد أُدخل خطأً */
+  const account = id => run(async () => {
+    const c = await call('debtor', { id });
+    const m = modal({ title: `حساب ${c.name}`, wide: true, body: `<p>الدين الحالي: <b class="red">${M(c.balance)}</b></p>${table(['الوقت', 'الحركة', 'المبلغ', 'المستخدم', 'ملاحظة', ''], c.rows.map(x => tr([T(x.at), KIND[x.kind] + (x.sale_id ? ` <span class="muted sm">فاتورة ${N(x.sale_id)}</span>` : ''), `<b class="${x.amount > 0 ? 'red' : 'grn'}">${x.amount > 0 ? '+' : '−'} ${N(Math.abs(x.amount))}</b>`, h(x.user), h(x.note) || '-', act(x.kind === 'pay' || x.kind === 'add' ? `<button type="button" class="lite s" data-mv="${x.id}">حذف</button>` : '')])))}` });
+    on(m.el, 'click', '[data-mv]', b => ask('حذف الحركة', 'سيُحذف هذا المبلغ ويرجع الدين كما كان قبله.', '🗑️ حذف', async () => { await call('movement_delete', { id: +b.dataset.mv }); m.close(); p.load(); setTimeout(() => account(id)); }));
   });
-  if (who) $('#all', el).onclick = () => go('debt_log');
+  $('#new', el).onclick = () => modal({ title: 'تسجيل دين بلا فاتورة', ok: '💾 حفظ', body: `${inp('اسم المديون', 'name')}${inp('رقم الهاتف', 'phone', '', LTR)}${inp('المبلغ', 'amount', '', 'inputmode="numeric"')}${inp('ملاحظة', 'note')}`, onOk: async m => after(await call('debt_change', { name: val(m.el, 'name'), phone: digits(val(m.el, 'phone')), amount: int(val(m.el, 'amount'), 'المبلغ'), note: val(m.el, 'note') })) });
 }
 
 // ---- المستخدمون ----

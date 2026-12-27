@@ -104,12 +104,69 @@ fn debts() {
     let r = t.ok("sale_return", obj! {"id" => i(&v, "id"), "items" => vec![obj!{"id" => item, "qty" => 2}]});
     assert_eq!((i(&r, "back_debt"), i(&r, "back_cash")), (5000, 15000));
     t.ok("debt_change", obj! {"name" => "سعد", "amount" => 7000, "note" => "دين قديم"});
-    let l = t.ok("debt_log", obj! {"customer" => id});
-    assert_eq!((i(&l, "count"), i(&l, "paid"), i(&l, "added")), (4, 30000, 35000));
+    let l = t.ok("debtor", obj! {"id" => id});
+    assert_eq!((arr(&l, "rows").len(), i(&l, "balance")), (4, 0));
     // الرصيد يساوي مجموع الحركات دائماً
     assert_eq!(t.app.db.int("SELECT COUNT(*) FROM customers c WHERE balance<>(SELECT COALESCE(SUM(amount),0) FROM ledger WHERE customer_id=c.id)", p![]).unwrap(), 0);
     // المقبوض: 5000 عند البيع + 30000 تسديد − 15000 مرجع
     assert_eq!(i(&t.ok("sales", obj! {}), "cash"), 20000);
+}
+
+#[test]
+fn discount() {
+    let mut t = T::new("discount");
+    let a = t.product("شاحن", "1", 1000, 600, 100);
+    t.err("sale_save", obj! {"items" => vec![line(a, 1, 1000)], "discount" => 1001});
+    let v = t.ok("sale_save", obj! {"items" => vec![line(a, 3, 1000)], "discount" => 500});
+    assert_eq!((i(&v, "total"), i(&v, "paid"), i(&v, "discount")), (2500, 2500, 500));
+    assert_eq!(i(&t.ok("sales", obj! {}), "profit"), 700);
+    // إرجاع قطعة قطعة: المجموع المُرجع يساوي المدفوع بالضبط
+    let item = i(&arr(&v, "items")[0], "id");
+    let one = obj! {"id" => i(&v, "id"), "items" => vec![obj!{"id" => item, "qty" => 1}]};
+    let got: Vec<i64> = (0..3).map(|_| i(&t.ok("sale_return", one.clone()), "back_cash")).collect();
+    assert_eq!(got, [833, 833, 834]);
+    let l = t.ok("sales", obj! {});
+    assert_eq!((i(&l, "cash"), i(&l, "profit")), (0, 0));
+    // مع الدين: المتبقي يُحسب بعد الخصم
+    let v = t.ok("sale_save", obj! {"items" => vec![line(a, 2, 1000)], "discount" => 200, "debt" => true, "paid" => 800, "name" => "سعد"});
+    assert_eq!(i(&v, "debt"), 1000);
+}
+
+#[test]
+fn debtor_account() {
+    let mut t = T::new("account");
+    t.ok("debt_change", obj! {"name" => "سعد", "amount" => 50000});
+    let id = i(&arr(&t.ok("debtors", obj! {}), "rows")[0], "id");
+    t.ok("debt_change", obj! {"pay" => true, "id" => id, "amount" => 20000});
+    assert_eq!(t.balance("سعد"), 30000);
+    let c = t.ok("debtor", obj! {"id" => id});
+    let (pay, add) = (i(&arr(&c, "rows")[0], "id"), i(&arr(&c, "rows")[1], "id"));
+    t.err("movement_delete", obj! {"id" => add}).contains("لا يمكن");
+    t.ok("movement_delete", obj! {"id" => pay});
+    assert_eq!(t.balance("سعد"), 50000);
+    assert_eq!(i(&t.ok("sales", obj! {}), "cash"), 0);
+    t.ok("debtor_save", obj! {"id" => id, "name" => "سعد محمود", "phone" => "0770", "balance" => 45000});
+    assert_eq!(t.balance("سعد محمود"), 45000);
+    t.ok("debt_change", obj! {"name" => "علي", "phone" => "0780", "amount" => 5});
+    assert!(t.err("debtor_save", obj! {"id" => id, "name" => "علي", "phone" => "0780", "balance" => 1}).contains("آخر"));
+    t.ok("debtor_delete", obj! {"id" => id});
+    assert_eq!(i(&t.ok("debtors", obj! {}), "count"), 1);
+    assert_eq!(t.app.db.int("SELECT COUNT(*) FROM customers c WHERE balance<>(SELECT COALESCE(SUM(amount),0) FROM ledger WHERE customer_id=c.id)", p![]).unwrap(), 0);
+}
+
+/// قاعدة بيانات الإصدار 1.0.0 تُرقّى وتبقى فواتيرها
+#[test]
+fn upgrade_from_first_version() {
+    let mut t = T::new("upgrade");
+    let a = t.product("مادة", "1", 1000, 1, 5);
+    t.ok("sale_save", obj! {"items" => vec![line(a, 2, 1000)]});
+    t.app.db.batch("ALTER TABLE sales DROP COLUMN discount; PRAGMA user_version=1;").unwrap();
+    t.app = App::open(&t.dir.join("k.db"), &t.dir.join("backups")).unwrap();
+    t.tok = s(&t.app.call("", "login", &obj! {"name" => "علي", "password" => "1234"}).unwrap(), "token");
+    let l = t.ok("sales", obj! {});
+    assert_eq!((i(&l, "total"), i(&l, "discount")), (2000, 0));
+    t.ok("sale_save", obj! {"items" => vec![line(a, 1, 1000)], "discount" => 100});
+    assert!(std::fs::read_dir(t.dir.join("backups")).unwrap().any(|f| f.unwrap().file_name().to_string_lossy().contains("before-update")));
 }
 
 #[test]
@@ -161,7 +218,7 @@ fn users_and_permissions() {
     let admin = t.tok.clone();
     t.tok = s(&t.app.call("", "login", &obj! {"name" => "حسن", "password" => "٩٩٩٩"}).unwrap(), "token");
     t.ok("products", obj! {});
-    for a in ["sales", "sale", "buys", "debtors", "debt_log", "users", "backup_now", "backup_list", "settings_save", "sale_return", "buy_save", "debt_change", "user_save", "backup_restore"] {
+    for a in ["sales", "sale", "buys", "debtors", "debtor", "debtor_save", "debtor_delete", "movement_delete", "users", "backup_now", "backup_list", "settings_save", "sale_return", "buy_save", "debt_change", "user_save", "backup_restore"] {
         assert!(t.err(a, obj! {}).contains("صلاحية") || t.err(a, obj! {}).contains("للمدير"), "{a}");
     }
     assert!(t.app.call(&admin, "users", &obj! {}).is_err());

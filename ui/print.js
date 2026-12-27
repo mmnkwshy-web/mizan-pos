@@ -39,7 +39,8 @@ function drawSale(v) {
   if (!rest.length) o.center('فاتورة مرتجعة بالكامل', o.fs, true);
   o.rule();
   o.pair('عدد القطع', fmt(rest.reduce((a, i) => a + i.qty - i.returned, 0)));
-  if (v.returned) o.pair('المرتجع', fmt(v.returned));
+  if (v.returned) { o.pair('مبلغ المرتجع', fmt(v.returned)); if (v.discount) o.pair('خصم الفاتورة الأصلية', fmt(v.discount)); }
+  if (v.discount && !v.returned) { o.pair('قبل الخصم', fmt(v.total + v.discount)); o.pair('الخصم', fmt(v.discount)); }
   o.pair(`المجموع (${S.set.currency})`, fmt(v.total - v.returned), o.fs * 1.3, true);
   if (v.debt) { o.pair('المدفوع', fmt(v.paid)); o.pair('الباقي دين', fmt(v.debt), o.fs * 1.1, true); if (v.balance) o.pair('مجموع ديون الزبون الآن', fmt(v.balance)); }
   return receiptFoot(o);

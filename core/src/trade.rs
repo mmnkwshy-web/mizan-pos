@@ -17,6 +17,12 @@ impl App {
         if total > MAX_MONEY {
             return Err("مجموع الفاتورة أكبر من الحد المسموح".into());
         }
+        // total بعد الخصم هو المبلغ المعتمد في كل الحسابات
+        let discount = ranged(p, "discount", 0, MAX_MONEY, "الخصم")?;
+        if discount > total {
+            return Err("الخصم أكبر من مجموع الفاتورة".into());
+        }
+        total -= discount;
         let (name, phone) = (text(p, "name"), clean(&text(p, "phone")));
         let paid = if flag(p, "debt") { ranged(p, "paid", 0, total, "المبلغ المدفوع")? } else { total };
         let debt = total - paid;
@@ -26,8 +32,8 @@ impl App {
         let customer = if name.is_empty() { Value::Null } else { self.customer(&name, &phone, debt > 0)? };
         let at = self.now()?;
         let id = self.db.insert(
-            "INSERT INTO sales(at,user,customer_id,name,phone,total,paid,debt,pieces) VALUES(?,?,?,?,?,?,?,?,?)",
-            p![at, u.name.clone(), customer.clone(), name, phone, total, paid, debt, pieces],
+            "INSERT INTO sales(at,user,customer_id,name,phone,total,paid,debt,pieces,discount) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            p![at, u.name.clone(), customer.clone(), name, phone, total, paid, debt, pieces, discount],
         )?;
         let oversell = self.setting("oversell")? == "1";
         for i in items {
@@ -86,7 +92,7 @@ impl App {
         let page = ranged(p, "page", 0, 1_000_000, "رقم الصفحة")?;
         let mut out = self
             .db
-            .one(&format!("SELECT COUNT(*) count, COALESCE(SUM(s.total),0) total, COALESCE(SUM(s.debt),0) debt FROM sales s WHERE 1=1{w}"), &args)?
+            .one(&format!("SELECT COUNT(*) count, COALESCE(SUM(s.total),0) total, COALESCE(SUM(s.debt),0) debt, COALESCE(SUM(s.discount),0) discount FROM sales s WHERE 1=1{w}"), &args)?
             .unwrap_or(obj! {});
         if q.is_empty() {
             // المقبوض فعلياً في الفترة: المدفوع عند البيع + تسديد الديون − المُرجع نقداً
@@ -102,12 +108,15 @@ impl App {
             set(&mut out, "settled", settled);
             set(&mut out, "cash", paid + settled - back);
             if u.admin {
-                let v = self.db.int(&format!("SELECT COALESCE(SUM((i.price-i.cost)*(i.qty-i.returned)),0) FROM sales s JOIN sale_items i ON i.sale_id=s.id WHERE 1=1{w}"), &args)?;
+                // الصافي بعد الخصم والمرتجع، ناقص كلفة ما بقي عند الزبائن
+                let net = self.db.int(&format!("SELECT COALESCE(SUM(s.total-s.returned),0) FROM sales s WHERE 1=1{w}"), &args)?;
+                let cost = self.db.int(&format!("SELECT COALESCE(SUM(i.cost*(i.qty-i.returned)),0) FROM sales s JOIN sale_items i ON i.sale_id=s.id WHERE 1=1{w}"), &args)?;
+                let v = net - cost;
                 set(&mut out, "profit", v);
             }
         }
         let rows = self.db.rows(
-            &format!("SELECT s.id,s.at,s.user,s.name,s.phone,s.total,s.paid,s.debt,s.returned,s.pieces FROM sales s WHERE 1=1{w} ORDER BY s.id DESC LIMIT {PAGE} OFFSET {}", page * PAGE),
+            &format!("SELECT s.id,s.at,s.user,s.name,s.phone,s.total,s.paid,s.debt,s.returned,s.pieces,s.discount FROM sales s WHERE 1=1{w} ORDER BY s.id DESC LIMIT {PAGE} OFFSET {}", page * PAGE),
             &args,
         )?;
         set(&mut out, "rows", rows);
@@ -119,7 +128,11 @@ impl App {
         u.need("sales")?;
         let id = num(p, "id")?;
         let s = self.sale_row(id, false)?;
-        let mut amount = 0i64;
+        let (mut back, mut gross) = (0i64, 0i64);
+        for r in list(&s, "items") {
+            back += gi(r, "returned") * gi(r, "price");
+            gross += gi(r, "qty") * gi(r, "price");
+        }
         for i in list(p, "items") {
             let (item, q) = (num(i, "id")?, ranged(i, "qty", 0, MAX_QTY, "عدد المرتجع")?);
             if q == 0 {
@@ -130,11 +143,13 @@ impl App {
                 return Err(format!("العدد المرتجع من «{}» أكبر من المتبقي في الفاتورة", gs(r, "name")));
             }
             self.db.exec("UPDATE products SET qty=qty+? WHERE id=?", p![q, gi(r, "product_id")])?;
-            amount += q * gi(r, "price");
+            back += q * gi(r, "price");
         }
         if list(p, "items").iter().all(|i| gi(i, "qty") == 0) {
             return Err("حدد عدد القطع المرتجعة".into());
         }
+        // نصيب المرتجع من الخصم يُطرح منه، ومجموع المرتجعات لا يتجاوز ما دُفع فعلاً
+        let amount = if gross == 0 { 0 } else { (gi(&s, "total") as i128 * back as i128 / gross as i128) as i64 - gi(&s, "returned") };
         let before = self.db.int("SELECT COALESCE(SUM(debt),0) FROM returns WHERE sale_id=?", p![id])?;
         let debt = amount.min(gi(&s, "debt") - before).min(gi(&s, "balance")).max(0);
         self.db.insert("INSERT INTO returns(at,sale_id,user,cash,debt) VALUES(?,?,?,?,?)", p![self.now()?, id, u.name.clone(), amount - debt, debt])?;

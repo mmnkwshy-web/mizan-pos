@@ -73,23 +73,56 @@ impl App {
         Ok(self.db.one("SELECT l.*, c.name, c.phone FROM ledger l JOIN customers c ON c.id=l.customer_id WHERE l.id=?", p![l])?.unwrap_or(Value::Null))
     }
 
-    pub(crate) fn debt_log(&self, u: &User, p: &Value) -> R<Value> {
+    fn owing(&self, id: i64) -> R<Value> {
+        self.db.one("SELECT id,name,phone,balance FROM customers WHERE id=?", p![id])?.ok_or("الزبون غير موجود".into())
+    }
+
+    /// حساب المديون مع آخر حركاته
+    pub(crate) fn debtor(&self, u: &User, p: &Value) -> R<Value> {
         u.need("debts")?;
-        let mut args = vec![];
-        let mut w = period(p, "l.at", &mut args);
-        let customer = num(p, "customer")?;
-        if customer > 0 {
-            w.push_str(" AND l.customer_id=?");
-            args.push(customer.into());
+        let mut c = self.owing(num(p, "id")?)?;
+        let rows = self.db.rows("SELECT id,at,kind,amount,sale_id,user,note FROM ledger WHERE customer_id=? ORDER BY id DESC LIMIT 100", p![gi(&c, "id")])?;
+        set(&mut c, "rows", rows);
+        Ok(c)
+    }
+
+    /// تعديل الاسم والهاتف ومبلغ الدين. فرق المبلغ يُسجل كحركة تعديل ولا يُحسب نقداً مقبوضاً.
+    pub(crate) fn debtor_save(&self, u: &User, p: &Value) -> R<Value> {
+        u.need("debts")?;
+        let c = self.owing(num(p, "id")?)?;
+        let id = gi(&c, "id");
+        let (name, phone) = (need_text(p, "name", "اسم المديون")?, clean(&text(p, "phone")));
+        let n = norm(&name);
+        if self.db.int("SELECT COUNT(*) FROM customers WHERE norm=? AND phone=? AND id<>?", p![n.clone(), phone.clone(), id])? > 0 {
+            return Err("يوجد زبون آخر بنفس الاسم والهاتف".into());
         }
-        w.push_str(&words(&text(p, "q"), "c.norm||' '||c.phone", &mut args));
-        let page = ranged(p, "page", 0, 1_000_000, "رقم الصفحة")?;
-        let from = format!("FROM ledger l JOIN customers c ON c.id=l.customer_id WHERE 1=1{w}");
-        let mut out = self
-            .db
-            .one(&format!("SELECT COUNT(*) count, COALESCE(SUM(CASE WHEN l.kind='pay' THEN -l.amount ELSE 0 END),0) paid, COALESCE(SUM(CASE WHEN l.amount>0 THEN l.amount ELSE 0 END),0) added {from}"), &args)?
-            .unwrap_or(obj! {});
-        set(&mut out, "rows", self.db.rows(&format!("SELECT l.*, c.name, c.phone {from} ORDER BY l.id DESC LIMIT {PAGE} OFFSET {}", page * PAGE), &args)?);
-        Ok(out)
+        self.db.exec("UPDATE customers SET name=?, norm=?, phone=? WHERE id=?", p![name, n, phone, id])?;
+        let diff = ranged(p, "balance", 0, MAX_MONEY, "مبلغ الدين")? - gi(&c, "balance");
+        if diff != 0 {
+            self.ledger(u, id, "edit", diff, 0, "")?;
+        }
+        self.owing(id)
+    }
+
+    /// يُصفّر الدين فيختفي من القائمة، وتبقى فواتيره في سجل البيع
+    pub(crate) fn debtor_delete(&self, u: &User, p: &Value) -> R<Value> {
+        u.need("debts")?;
+        let c = self.owing(num(p, "id")?)?;
+        if gi(&c, "balance") > 0 {
+            self.ledger(u, gi(&c, "id"), "delete", -gi(&c, "balance"), 0, "")?;
+        }
+        Ok(Value::Null)
+    }
+
+    /// حذف تسديد أو دين يدوي أُدخل خطأً، ويرجع الرصيد كما كان قبله
+    pub(crate) fn movement_delete(&self, u: &User, p: &Value) -> R<Value> {
+        u.need("debts")?;
+        let l = self.db.one("SELECT id,customer_id,amount FROM ledger WHERE id=? AND kind IN ('pay','add')", p![num(p, "id")?])?.ok_or("لا يمكن حذف هذه الحركة")?;
+        let c = gi(&l, "customer_id");
+        if self.db.exec("UPDATE customers SET balance=balance-? WHERE id=? AND balance-?>=0", p![gi(&l, "amount"), c, gi(&l, "amount")])? == 0 {
+            return Err("لا يمكن الحذف: سدد الزبون أكثر من المتبقي بعد حذف هذا الدين".into());
+        }
+        self.db.exec("DELETE FROM ledger WHERE id=?", p![gi(&l, "id")])?;
+        self.debtor(u, &obj! {"id" => c})
     }
 }

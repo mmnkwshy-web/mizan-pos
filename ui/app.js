@@ -7,7 +7,6 @@ const PAGES = [
   ['sales', '🧾 سجل البيع', () => can('sales'), salesPage],
   ['buys', '📥 سجل الشراء', () => can('buy'), buysPage],
   ['debtors', '📒 المديونون', () => can('debts'), debtorsPage],
-  ['debt_log', '📖 سجل المديونين', () => can('debts'), debtLogPage],
   ['users', '👥 المستخدمون', () => S.me.admin, usersPage],
   ['settings', '⚙️ الإعدادات', () => true, settingsPage],
 ];

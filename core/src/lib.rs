@@ -17,10 +17,10 @@ pub const PERMS: &[(&str, &str, &str)] = &[
     ("sales", "سجل البيع", "عرض الفواتير السابقة وإعادة طباعتها والإرجاع منها"),
     ("stock", "المخزن", "إضافة المواد وتعديلها وحذفها وطباعة الباركود"),
     ("buy", "الشراء", "تسجيل الشراء وعرض سجل الشراء"),
-    ("debts", "المديونون", "عرض الديون وتسجيل التسديد وسجل المديونين"),
+    ("debts", "المديونون", "عرض الديون وتسجيل التسديد وتعديل حساب المديون أو حذفه"),
 ];
 
-pub(crate) const DB_VERSION: i64 = 1;
+pub(crate) const DB_VERSION: i64 = 2;
 pub(crate) const MAX_MONEY: i64 = 1_000_000_000_000;
 pub(crate) const MAX_QTY: i64 = 1_000_000;
 /// عدد الصفوف في كل صفحة من الجداول
@@ -167,10 +167,18 @@ impl App {
 
     pub(crate) fn init(&self) -> R<()> {
         self.db.batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA cache_size=-65536;")?;
-        if self.db.int("PRAGMA user_version", p![])? > DB_VERSION {
+        let ver = self.db.int("PRAGMA user_version", p![])?;
+        if ver > DB_VERSION {
             return Err("قاعدة البيانات من إصدار أحدث من هذا البرنامج. حدّث البرنامج أولاً.".into());
         }
-        let r = self.db.batch(&format!("BEGIN IMMEDIATE; {} PRAGMA user_version={DB_VERSION}; COMMIT;", include_str!("schema.sql")));
+        // الترقية من 1 إلى 2 (الخصم): نسخة احتياطية أولاً، ثم تُنفذ كلها أو لا يُنفذ منها شيء
+        let upgrade = if ver == 1 {
+            self.backup("before-update")?;
+            "ALTER TABLE sales ADD COLUMN discount INTEGER NOT NULL DEFAULT 0;"
+        } else {
+            ""
+        };
+        let r = self.db.batch(&format!("BEGIN IMMEDIATE; {upgrade} {} PRAGMA user_version={DB_VERSION}; COMMIT;", include_str!("schema.sql")));
         if r.is_err() {
             let _ = self.db.batch("ROLLBACK");
         }
@@ -263,7 +271,10 @@ impl App {
             "names" => self.names(p),
             "debtors" => self.debtors(u, p),
             "debt_change" => self.debt_change(u, p),
-            "debt_log" => self.debt_log(u, p),
+            "debtor" => self.debtor(u, p),
+            "debtor_save" => self.debtor_save(u, p),
+            "debtor_delete" => self.debtor_delete(u, p),
+            "movement_delete" => self.movement_delete(u, p),
             _ => Err("عملية غير معروفة".into()),
         }
     }
