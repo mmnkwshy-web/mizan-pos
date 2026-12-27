@@ -1,0 +1,45 @@
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS users(
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE UNIQUE, salt TEXT NOT NULL, hash TEXT NOT NULL,
+  admin INTEGER NOT NULL DEFAULT 0, perms TEXT NOT NULL DEFAULT '', active INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE IF NOT EXISTS products(
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL, barcode TEXT, norm TEXT NOT NULL,
+  price INTEGER NOT NULL DEFAULT 0, cost INTEGER NOT NULL DEFAULT 0, qty INTEGER NOT NULL DEFAULT 0,
+  min_qty INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1);
+CREATE UNIQUE INDEX IF NOT EXISTS ix_products_barcode ON products(barcode) WHERE barcode IS NOT NULL;
+-- البحث يمشي على هذا الفهرس بالترتيب ويتوقف عند اكتمال الصفحة، فيبقى سريعاً مع مئات آلاف المواد
+CREATE INDEX IF NOT EXISTS ix_products_norm ON products(active, norm);
+CREATE INDEX IF NOT EXISTS ix_products_low ON products(norm) WHERE active=1 AND qty<=min_qty;
+CREATE TABLE IF NOT EXISTS customers(
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL, norm TEXT NOT NULL, phone TEXT NOT NULL DEFAULT '', balance INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS ix_customers_norm ON customers(norm);
+CREATE INDEX IF NOT EXISTS ix_customers_debt ON customers(balance) WHERE balance>0;
+CREATE TABLE IF NOT EXISTS sales(
+  id INTEGER PRIMARY KEY, at TEXT NOT NULL, user TEXT NOT NULL, customer_id INTEGER REFERENCES customers(id),
+  name TEXT NOT NULL DEFAULT '', phone TEXT NOT NULL DEFAULT '', total INTEGER NOT NULL, paid INTEGER NOT NULL,
+  debt INTEGER NOT NULL DEFAULT 0, returned INTEGER NOT NULL DEFAULT 0, pieces INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS ix_sales_at ON sales(at);
+CREATE TABLE IF NOT EXISTS sale_items(
+  id INTEGER PRIMARY KEY, sale_id INTEGER NOT NULL REFERENCES sales(id), product_id INTEGER NOT NULL REFERENCES products(id),
+  name TEXT NOT NULL, barcode TEXT NOT NULL DEFAULT '', qty INTEGER NOT NULL, price INTEGER NOT NULL, cost INTEGER NOT NULL,
+  returned INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS ix_sale_items_sale ON sale_items(sale_id);
+CREATE TABLE IF NOT EXISTS returns(
+  id INTEGER PRIMARY KEY, at TEXT NOT NULL, sale_id INTEGER NOT NULL REFERENCES sales(id), user TEXT NOT NULL,
+  cash INTEGER NOT NULL, debt INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS ix_returns_at ON returns(at);
+CREATE INDEX IF NOT EXISTS ix_returns_sale ON returns(sale_id);
+CREATE TABLE IF NOT EXISTS buys(
+  id INTEGER PRIMARY KEY, at TEXT NOT NULL, user TEXT NOT NULL, supplier TEXT NOT NULL DEFAULT '', phone TEXT NOT NULL DEFAULT '',
+  notes TEXT NOT NULL DEFAULT '', total INTEGER NOT NULL, pieces INTEGER NOT NULL, cancelled INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS ix_buys_at ON buys(at);
+CREATE TABLE IF NOT EXISTS buy_items(
+  id INTEGER PRIMARY KEY, buy_id INTEGER NOT NULL REFERENCES buys(id), product_id INTEGER NOT NULL REFERENCES products(id),
+  name TEXT NOT NULL, barcode TEXT NOT NULL DEFAULT '', qty INTEGER NOT NULL, cost INTEGER NOT NULL, price INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS ix_buy_items_buy ON buy_items(buy_id);
+-- كل حركة دين: موجب = زاد الدين، سالب = نقص
+CREATE TABLE IF NOT EXISTS ledger(
+  id INTEGER PRIMARY KEY, at TEXT NOT NULL, customer_id INTEGER NOT NULL REFERENCES customers(id), kind TEXT NOT NULL,
+  amount INTEGER NOT NULL, balance INTEGER NOT NULL, sale_id INTEGER, user TEXT NOT NULL, note TEXT NOT NULL DEFAULT '');
+CREATE INDEX IF NOT EXISTS ix_ledger_at ON ledger(at);
+CREATE INDEX IF NOT EXISTS ix_ledger_customer ON ledger(customer_id);
