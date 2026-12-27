@@ -16,6 +16,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Test core
         run: cargo test -p pos-core
+      - name: Test silent printing
+        shell: pwsh
+        run: |
+          rustc --edition 2021 --test src-tauri/src/win.rs -o win-test.exe
+          if ($LASTEXITCODE) { exit 1 }
+          ./win-test.exe --nocapture
+      - uses: actions/upload-artifact@v4
+        with:
+          name: print-test
+          path: print-test.pdf
+          if-no-files-found: ignore
       - name: Build app and installer
         run: npx --yes @tauri-apps/cli@2 build
       - uses: actions/upload-artifact@v4

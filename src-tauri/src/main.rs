@@ -28,6 +28,12 @@ fn print_raw(printer: String, data: Vec<u8>) -> Result<(), String> {
     win::print_raw(&printer, &data)
 }
 
+/// يطبع صورة الوصل عبر تعريف الطابعة في ويندوز، بلا نافذة أيضاً.
+#[tauri::command(async)]
+fn print_image(printer: String, width: u32, data: Vec<u8>) -> Result<(), String> {
+    win::print_image(&printer, width as usize, &data, None)
+}
+
 fn open_core(app: &tauri::App) -> Result<App, String> {
     let dir = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -62,7 +68,7 @@ fn main() {
                 .build()?;
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![api, printers, print_raw])
+        .invoke_handler(tauri::generate_handler![api, printers, print_raw, print_image])
         .run(tauri::generate_context!());
     if let Err(e) = result {
         win::fatal(&format!("تعذر تشغيل البرنامج:\n{e}"));

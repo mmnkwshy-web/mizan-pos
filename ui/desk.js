@@ -147,6 +147,7 @@ function desk(el, kind) {
     const off = discount(d.rows.reduce((a, r) => a + r.qty * r.price, 0));
     const v = await call('sale_save', { discount: off, name: d.name, phone: digits(d.phone), debt: d.debt, paid: d.debt ? int(d.paid, 'المبلغ المدفوع') : 0, items: d.rows.map(r => ({ product_id: r.id, qty: r.qty, price: r.price })) });
     S.last = v; d = blank(); fill(); scan.focus(); toast(`حُفظت الفاتورة رقم ${v.id}`);
+    if (printOff()) return;
     try { await printSale(v); } catch (e) { toast(`الفاتورة محفوظة لكن الوصل لم يُطبع. ${why(e)}`, true); }
   }, $('#save', el));
   $('#save', el).onclick = save;

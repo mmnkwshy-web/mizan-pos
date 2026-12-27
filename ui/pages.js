@@ -54,20 +54,34 @@ const salesPage = el => listPage(el, {
   open: (x, load) => run(async () => saleDialog(await call('sale', { id: x.id }), load)),
 });
 function saleDialog(v, done = () => 0) {
-  const left = v.items.some(i => i.qty > i.returned);
+  const left = i => i.qty - i.returned, rest = v.items.filter(i => left(i) > 0);
+  // نفس حساب النواة: نصيب المرتجع من الخصم يُطرح
+  const gross = v.items.reduce((a, i) => a + i.qty * i.price, 0), was = v.items.reduce((a, i) => a + i.returned * i.price, 0), worth = add => gross ? Math.floor(v.total * (was + add) / gross) - v.returned : 0;
   const m = modal({
     title: `فاتورة رقم ${v.id}`, wide: true,
-    extra: `<button type="button" id="pr">🖨️ طباعة الوصل</button>${left ? '<button type="button" class="lite" id="rt">↩️ إرجاع مواد</button>' : ''}`,
+    extra: `<button type="button" id="pr">🖨️ طباعة الوصل</button>${rest.length ? '<button type="button" class="lite" id="rt">↩️ إرجاع الفاتورة كاملة</button>' : ''}`,
     body: `<div class="meta"><div>الوقت: ${T(v.at)}</div><div>البائع: <b>${h(v.user)}</b></div><div>الزبون: <b>${h(v.name) || 'زبون نقدي'}</b></div><div>الهاتف: ${X(v.phone)}</div></div>
-      ${table(['المادة', 'الباركود', 'العدد', 'السعر', 'المجموع', 'المرتجع'], v.items.map(i => tr([h(i.name), X(i.barcode), N(i.qty), N(i.price), N(i.qty * i.price), `<span class="done">${i.returned ? N(i.returned) : '-'}</span><input type="text" inputmode="numeric" name="r${i.id}" value="0" aria-label="عدد المرتجع من ${h(i.name)}" hidden ${i.qty > i.returned ? '' : 'disabled'}>`])))}
+      ${table(['المادة', 'الباركود', 'العدد', 'السعر', 'المجموع', 'المرتجع', ''], v.items.map((i, n) => tr([h(i.name), X(i.barcode), N(i.qty), N(i.price), N(i.qty * i.price), i.returned ? `<b class="red">${N(i.returned)}</b>` : '-', act(left(i) > 0 ? `<button type="button" class="s" data-rt="${n}">↩️ إرجاع</button>` : '<span class="badge r">مرتجعة</span>')])))}
       <div style="margin-top:12px">${v.discount ? `<div class="tot"><span>قبل الخصم</span><span>${M(v.total + v.discount)}</span></div><div class="tot"><span>الخصم</span><span>${M(v.discount)}</span></div>` : ''}<div class="tot"><span>المجموع</span><span>${M(v.total)}</span></div>${v.debt ? `<div class="tot"><span>المدفوع عند البيع</span><span>${M(v.paid)}</span></div><div class="tot red"><span>سُجل ديناً</span><span>${M(v.debt)}</span></div>` : ''}${v.returns.map(r => `<div class="tot red"><span>مرتجع ${T(r.at)} (${h(r.user)})</span><span>${M(r.cash + r.debt)}</span></div>`).join('')}</div>`,
   });
   $('#pr', m.el).onclick = e => run(() => printSale(v), e.currentTarget);
-  const rt = $('#rt', m.el); let armed = false;
-  if (rt) rt.onclick = () => {
-    if (!armed) { armed = true; $$('.done', m.el).forEach(x => x.hidden = true); $$('td input', m.el).forEach(x => x.hidden = false); rt.textContent = '↩️ تأكيد الإرجاع'; rt.className = 'bad'; const f = $('td input:not([disabled])', m.el); f.focus(); f.select(); return toast('اكتب عدد القطع المرتجعة ثم اضغط تأكيد'); }
-    run(async () => { const r = await call('sale_return', { id: v.id, items: v.items.filter(i => i.qty > i.returned).map(i => ({ id: i.id, qty: int(val(m.el, 'r' + i.id), 'عدد المرتجع') })) }); m.close(); done(); saleDialog(r, done); toast([r.back_cash && `أعد للزبون ${fmt(r.back_cash)} نقداً`, r.back_debt && `خُصم ${fmt(r.back_debt)} من دينه`].filter(Boolean).join('، ') || 'تم الإرجاع'); }, rt);
+  const give = async items => {
+    const r = await call('sale_return', { id: v.id, items }); m.close(); done(); setTimeout(() => saleDialog(r, done));
+    toast([r.back_cash && `أعد للزبون ${fmt(r.back_cash)} نقداً`, r.back_debt && `خُصم ${fmt(r.back_debt)} من دينه`].filter(Boolean).join('، ') || 'تم الإرجاع');
   };
+  on(m.el, 'click', '[data-rt]', b => {
+    const i = v.items[+b.dataset.rt], max = left(i);
+    modal({
+      title: `إرجاع: ${i.name}`, ok: '↩️ تأكيد الإرجاع', okClass: 'bad',
+      body: `<label for="f_rq">كم قطعة رجعت؟ <span class="muted">(الباقي في الفاتورة ${N(max)})</span></label><div class="step"><button type="button" class="lite" data-s="1" aria-label="زيادة">+</button><input type="text" inputmode="numeric" id="f_rq" name="rq" value="1" autocomplete="off"><button type="button" class="lite" data-s="-1" aria-label="إنقاص">−</button></div><p>قيمة المرتجع: <b id="rv"></b></p>`,
+      onOpen: x => {
+        const q = $('[name=rq]', x.el), show = () => { let n = 0; try { n = int(q.value); } catch { } $('#rv', x.el).innerHTML = n >= 1 && n <= max ? M(worth(n * i.price)) : `<span class="red">اكتب عدداً من 1 إلى ${N(max)}</span>`; };
+        q.addEventListener('input', show); on(x.el, 'click', '[data-s]', s => { let n = 1; try { n = int(q.value) + +s.dataset.s; } catch { } q.value = Math.min(max, Math.max(1, n)); show(); }); show();
+      },
+      onOk: x => { const n = int(val(x.el, 'rq'), 'العدد'); if (n < 1 || n > max) throw `اكتب عدداً من 1 إلى ${max}`; return give([{ id: i.id, qty: n }]); },
+    });
+  });
+  const rt = $('#rt', m.el); if (rt) rt.onclick = () => ask('إرجاع الفاتورة كاملة', `ستعود كل القطع الباقية إلى المخزن، وقيمتها ${fmt(worth(rest.reduce((a, i) => a + left(i) * i.price, 0)))} ${S.set.currency}.`, '↩️ إرجاع الكل', () => give(rest.map(i => ({ id: i.id, qty: left(i) }))));
 }
 
 // ---- سجل الشراء ----
@@ -95,7 +109,7 @@ function debtorsPage(el) {
     row: x => [`<b>${h(x.name)}</b>`, X(x.phone), `<b class="red">${M(x.balance)}</b>`, T(x.last), act('<button type="button" class="s" data-pay>💵 استلام مبلغ</button> <button type="button" class="lite s" data-ed>تعديل</button> <button type="button" class="lite s" data-rm>حذف</button>')],
     open: x => account(x.id),
   });
-  const after = r => { p.load(); toast(`سُجل. الدين المتبقي ${fmt(r.balance)}`); printCanvas(drawPayment(r)).catch(e => toast(`سُجل المبلغ لكن الوصل لم يُطبع. ${why(e)}`, true)); };
+  const after = r => { p.load(); toast(`سُجل. الدين المتبقي ${fmt(r.balance)}`); if (!printOff()) printCanvas(drawPayment(r)).catch(e => toast(`سُجل المبلغ لكن الوصل لم يُطبع. ${why(e)}`, true)); };
   on(el, 'click', '[data-pay]', b => { const x = p.of(b); modal({
     title: `استلام مبلغ من ${x.name}`, ok: '💾 حفظ وطباعة وصل', body: `<p>الدين الحالي: <b class="red">${M(x.balance)}</b></p>${inp('المبلغ الذي أعطاه', 'amount', '', 'inputmode="numeric"')}<p>المتبقي بعده: <b id="lf">${M(x.balance)}</b></p>${inp('ملاحظة', 'note')}`,
     onOpen: m => $('[name=amount]', m.el).addEventListener('input', e => { let v = x.balance; try { v -= int(e.target.value); } catch { } $('#lf', m.el).innerHTML = v < 0 ? '<span class="red">المبلغ أكبر من الدين</span>' : M(v); }),
@@ -129,13 +143,13 @@ function usersPage(el) {
 // ---- الإعدادات ----
 async function settingsPage(el) {
   hot = {}; onScan = null; const s = S.set, admin = S.me.admin, list = await native('printers').catch(() => []), cur = pref.get('printer');
-  const all = !cur || list.includes(cur) ? list : [cur, ...list];
+  const all = !cur || cur === NO_PRINT || list.includes(cur) ? list : [cur, ...list];
   el.innerHTML = `<div class="page"><div class="in"><div class="head"><h1>⚙️ الإعدادات</h1></div>
-    <form class="card" id="f1"><h3>🖨️ طابعة الوصل</h3><div class="g2">${sel('الطابعة', 'printer', [['', 'نافذة طباعة ويندوز في كل مرة'], ...all.map(p => [p, p])], cur)}${sel('عرض الورق', 'width', [['80', '80 مم'], ['58', '58 مم']], pref.get('width', '80'))}</div><p class="muted sm">اختر الطابعة الحرارية حتى يُطبع الوصل فور الحفظ بلا أي نافذة. إن طبعت رموزاً غير مفهومة فاختر «نافذة طباعة ويندوز».</p><button class="gold">💾 حفظ</button> <button type="button" class="lite" id="tst">طباعة تجربة</button></form>
+    <form class="card" id="f1"><h3>🖨️ طابعة الوصل</h3><div class="g2">${sel('الطابعة', 'printer', [['', 'اختر الطابعة…'], ...all.map(p => [p, p]), [NO_PRINT, 'بدون طباعة: حفظ فقط']], cur)}${sel('عرض الورق', 'width', [['80', '80 مم'], ['58', '58 مم']], pref.get('width', '80'))}${sel('طريقة الطباعة', 'method', [['raw', 'مباشرة (لأغلب الطابعات الحرارية)'], ['driver', 'عبر تعريف الطابعة في ويندوز']], pref.get('method', 'raw'))}</div><p class="muted sm">يُطبع الوصل فور الحفظ بلا أي نافذة. إن طبعت الطابعة رموزاً غير مفهومة أو لم تطبع فغيّر طريقة الطباعة.</p><button class="gold">💾 حفظ</button> <button type="button" class="lite" id="tst">طباعة تجربة</button></form>
     ${admin ? `<form class="card" id="f2"><h3>🏪 المحل والوصل</h3><div class="g2">${inp('اسم المحل', 'store_name', s.store_name)}${inp('سطر تحت الاسم', 'store_sub', s.store_sub)}${inp('الهاتف', 'store_phone', s.store_phone, LTR)}${inp('العنوان', 'store_address', s.store_address)}${inp('عبارة أسفل الوصل', 'footer', s.footer)}${inp('رمز العملة', 'currency', s.currency)}</div>${chk('السماح ببيع مادة عددها في المخزن صفر', 'oversell', s.oversell === '1')}<button class="gold">💾 حفظ</button></form>` : ''}
     <form class="card" id="f3"><h3>🔑 تغيير كلمة مروري</h3><div class="g2">${inp('الحالية', 'old').replace('type="text"', 'type="password"')}${inp('الجديدة', 'password').replace('type="text"', 'type="password"')}</div><button class="gold">تغيير</button></form>
     ${admin ? '<div class="card"><h3>💾 النسخ الاحتياطي</h3><p class="muted sm">تُؤخذ نسخة تلقائية كل يوم عند أول دخول. انسخ المجلد إلى قرص خارجي بين فترة وأخرى.</p><p class="sel sm" id="dir"></p><button type="button" class="gold" id="bk">أخذ نسخة الآن</button><div id="bl" style="margin-top:12px"></div></div>' : ''}</div></div>`;
-  const savePr = () => { pref.set('printer', val(el, 'printer')); pref.set('width', val(el, 'width')); };
+  const savePr = () => { pref.set('printer', val(el, 'printer')); pref.set('width', val(el, 'width')); pref.set('method', val(el, 'method')); };
   const form = (id, fn) => { const f = $(id, el); if (f) f.addEventListener('submit', e => { e.preventDefault(); run(() => fn(f), $('button.gold', f)); }); };
   form('#f1', () => { savePr(); toast('حُفظ إعداد الطابعة'); });
   $('#tst', el).onclick = e => run(async () => { savePr(); await printSale({ id: 0, at: `${day()} 12:00:00`, user: S.me.name, name: '', phone: '', total: 25000, paid: 25000, debt: 0, returned: 0, items: [{ name: 'وصل تجريبي', qty: 1, returned: 0, price: 25000 }] }); }, e.currentTarget);

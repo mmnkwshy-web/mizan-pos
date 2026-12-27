@@ -53,23 +53,33 @@ function drawPayment(v) {
   o.rule(); o.pair('المبلغ', fmt(Math.abs(v.amount)), o.fs * 1.3, true); o.pair('الدين المتبقي', fmt(v.balance), o.fs * 1.1, true);
   return receiptFoot(o);
 }
-/** صورة إلى أوامر ESC/POS */
-function raster(cv) {
+/** صورة إلى نقاط: بت لكل نقطة، 1 = أسود */
+function dots(cv) {
   const W = cv.width / 8, H = cv.height, px = cv.getContext('2d').getImageData(0, 0, cv.width, H).data, out = [];
-  for (let top = 0; top < H; top += 128) {
-    const n = Math.min(128, H - top); out.push(0x1d, 0x76, 0x30, 0, W & 255, W >> 8, n & 255, n >> 8);
-    for (let y = top; y < top + n; y++) for (let x = 0; x < W; x++) { let b = 0; for (let k = 0; k < 8; k++) { const i = (y * cv.width + x * 8 + k) * 4; if (px[i] * .3 + px[i + 1] * .59 + px[i + 2] * .11 < 150) b |= 128 >> k; } out.push(b); }
-  }
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) { let b = 0; for (let k = 0; k < 8; k++) { const i = (y * cv.width + x * 8 + k) * 4; if (px[i] * .3 + px[i + 1] * .59 + px[i + 2] * .11 < 150) b |= 128 >> k; } out.push(b); }
   return out;
 }
-const CUT = [0x1b, 0x64, 3, 0x1d, 0x56, 66, 0], INIT = [0x1b, 0x40];
-/** مباشرة إلى الطابعة المختارة، وإن لم تُختر فعبر نافذة طباعة ويندوز */
-async function printCanvas(cv) {
-  const printer = pref.get('printer');
-  if (printer) return native('print_raw', { printer, data: [...INIT, ...raster(cv), ...CUT] });
-  const mm = pref.get('width', '80') === '58' ? 58 : 80, inner = mm === 58 ? 48 : 72;
-  return printPage(`<div style="width:${inner}mm;margin:0 auto"><img style="width:100%;display:block" src="${cv.toDataURL()}"></div>`, `size:${mm}mm ${Math.ceil(cv.height / cv.width * inner) + 6}mm;margin:0`);
+/** نقاط إلى أوامر ESC/POS مع القص في النهاية */
+function escpos(width, d) {
+  const W = width / 8, H = d.length / W, out = [0x1b, 0x40];
+  for (let top = 0; top < H; top += 128) { const n = Math.min(128, H - top); out.push(0x1d, 0x76, 0x30, 0, W & 255, W >> 8, n & 255, n >> 8); for (let i = top * W; i < (top + n) * W; i++) out.push(d[i]); }
+  out.push(0x1b, 0x64, 3, 0x1d, 0x56, 66, 0); return out;
 }
+const NO_PRINT = '-', printOff = () => pref.get('printer') === NO_PRINT;
+/** الطابعة المختارة. إن لم تُختر وكانت في ويندوز طابعة حرارية واحدة معروفة تُعتمد تلقائياً */
+async function thePrinter() {
+  if (printOff()) throw 'الطباعة موقوفة من الإعدادات';
+  if (pref.get('printer')) return pref.get('printer');
+  const list = (await native('printers').catch(() => [])).filter(p => /thermal|receipt|xprinter|rongta|bixolon|sunmi|(^|[^a-z])(xp|pos|tm|rp|zj|gp|sp|hop|tsp|srp)[-_ ]?[a-z]?\d|(^|\D)(58|80)(mm|[^\d]|$)/i.test(p));
+  if (list.length !== 1) throw 'اختر الطابعة الحرارية من صفحة الإعدادات';
+  pref.set('printer', list[0]); return list[0];
+}
+/** كل الأوصال تُطبع مباشرة بلا نافذة */
+async function printDots(width, d) {
+  const printer = await thePrinter();
+  return pref.get('method', 'raw') === 'driver' ? native('print_image', { printer, width, data: d }) : native('print_raw', { printer, data: escpos(width, d) });
+}
+const printCanvas = cv => printDots(cv.width, dots(cv));
 const printSale = v => printCanvas(drawSale(v));
 
 // ---- ملصقات الباركود ----
@@ -91,13 +101,13 @@ function labelsDialog(items) {
   modal({
     title: '🏷️ طباعة الباركود', wide: items.length > 1, ok: '🖨️ طباعة',
     body: `${table(['المادة', 'الباركود', 'السعر', 'عدد الملصقات'], items.map((p, i) => tr([h(p.name), X(p.barcode), N(p.price), `<input type="text" inputmode="numeric" name="n${i}" value="${p.copies || 1}" aria-label="عدد الملصقات" ${i ? '' : 'autofocus'}>`])))}
-      <div class="g2" style="margin-top:12px">${sel('حجم الملصق', 'label', [['40x30', '40 × 30 مم'], ['50x25', '50 × 25 مم'], ['50x30', '50 × 30 مم'], ['58x40', '58 × 40 مم'], ['38x25', '38 × 25 مم']], pref.get('label', '40x30'))}${sel('الطابعة', 'lmode', [['win', 'طابعة ملصقات (نافذة ويندوز)'], ...(pref.get('printer') ? [['raw', 'طابعة الوصل الحرارية']] : [])], pref.get('lmode', 'win'))}</div>`,
+      <div class="g2" style="margin-top:12px">${sel('حجم الملصق', 'label', [['40x30', '40 × 30 مم'], ['50x25', '50 × 25 مم'], ['50x30', '50 × 30 مم'], ['58x40', '58 × 40 مم'], ['38x25', '38 × 25 مم']], pref.get('label', '40x30'))}${sel('الطابعة', 'lmode', [['win', 'طابعة ملصقات (نافذة ويندوز)'], ...(pref.get('printer') && !printOff() ? [['raw', 'طابعة الوصل الحرارية']] : [])], pref.get('lmode', 'win'))}</div>`,
     onOk: async m => {
       pref.set('label', val(m.el, 'label')); pref.set('lmode', val(m.el, 'lmode'));
       const all = items.flatMap((p, i) => { const n = int(val(m.el, 'n' + i), 'عدد الملصقات'); if (n < 0 || n > 500) throw 'عدد الملصقات بين 0 و500'; return Array(n).fill(p); });
       if (!all.length) throw 'حدد عدد الملصقات';
       if (all.length > 2000) throw 'اطبع 2000 ملصق كحد أقصى في المرة الواحدة';
-      if (val(m.el, 'lmode') === 'raw') { const seen = new Map(); const data = [...INIT]; for (const p of all) { if (!seen.has(p)) seen.set(p, raster(labelCanvas(p))); for (const b of seen.get(p)) data.push(b); } await native('print_raw', { printer: pref.get('printer'), data: [...data, ...CUT] }); return toast('أُرسلت الملصقات'); }
+      if (val(m.el, 'lmode') === 'raw') { const seen = new Map(), data = []; let width; for (const p of all) { if (!seen.has(p)) { const cv = labelCanvas(p); width = cv.width; seen.set(p, dots(cv)); } for (const b of seen.get(p)) data.push(b); } await printDots(width, data); return toast('أُرسلت الملصقات'); }
       const { w, l } = labelSize(); await printPage(all.map(labelHtml).join(''), `size:${w}mm ${l}mm;margin:0`);
     },
   });
